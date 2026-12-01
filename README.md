@@ -2,6 +2,8 @@
 
 Windows 版 Codex 的会话工具。右侧历史卡片可以跳回原提问，顶部仪表盘可以查看上下文余量、缓存读取、逐轮耗时，以及最近 30 天的用量。
 
+通过 Codex 桌面端连接的 SSH 会话也支持历史提问跳转和高亮。收到远程用量后，顶部显示上下文占用、会话累计 Token 和缓存命中率。远程用量尚未到达时，相关指标显示 `—`。
+
 **[下载 Windows 安装包](https://github.com/JCJ333/codex-enhancement-plugin/releases/latest/download/Codex-Enhancement-Plugin-Windows.zip)**
 
 ## 实机截图

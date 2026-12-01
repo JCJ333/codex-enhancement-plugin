@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='0.4.34.2-local.12', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='0.4.34.2-local.15', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
   if(window[KEY]?.version===VERSION)return;
   const previousEnabled=window[KEY]?.enabled;
   const previousActiveId=window[KEY]?.getActiveThreadId?.()||null;
@@ -404,12 +404,11 @@
     #diy-enhancement-settings .diy-close { background:#28599a; border-color:#5481bd; }`;
   let metricsSignature = '';
   function renderThreadMetrics() {
-    const threadId = currentHistoryThreadId();
-    const m = threadId && threadId === window.__diyInputHistoryThreadId ? window.__diyThreadMetrics : null;
-    const signature = JSON.stringify([threadId, m, uiLanguage]);
+    const {key:threadId, metrics:m, items} = currentConversationData();
+    const signature = JSON.stringify([threadId, m, uiLanguage, items.length]);
     if (signature === metricsSignature) return;
     metricsSignature = signature;
-    dashboardView?.update(m,window.__diyInputHistory||[],threadId);
+    dashboardView?.update(m,items,threadId);
     const en = uiLanguage === 'en';
     const label = (zh, english) => en ? english : zh;
     const num = value => Number.isFinite(value) ? value.toLocaleString(en?'en-US':'zh-CN') : '—';
@@ -466,7 +465,181 @@
   const historyFooter=document.createElement('div');historyFooter.id='diy-input-history-footer';historyFooter.style.cssText='display:flex;flex:0 0 auto;align-items:center;gap:6px;padding:8px;border-top:1px solid color-mix(in srgb,currentColor 14%,transparent);';
   historyPanel.append(historyHeading,historyBody,historyFooter);
   let historySignature='',draggingHistoryText='',historyDragStarted=false;
-  function currentHistoryThreadId(){return selectedThreadId();}
+  function currentHistoryThreadId(){return activeRemoteChat()?.key || selectedThreadId();}
+
+  const emptyHistory = [];
+  let remoteConversation = null;
+
+  function activeRemoteChat() {
+    const route = findViewRouter()?.state?.location;
+    const id = route?.pathname.match(/^\/local\/([^/]+)\/?$/)?.[1];
+    const hostId = new URLSearchParams(route?.search).get('hostId');
+    if (!id || !hostId || hostId === 'local') return null;
+    try {
+      const threadId = decodeURIComponent(id);
+      return {hostId, threadId, key:JSON.stringify([hostId,threadId])};
+    }
+    catch { return null; }
+  }
+
+  function currentConversationData() {
+    const remote = activeRemoteChat();
+    if (remote) {
+      const state = remoteConversation?.key === remote.key ? remoteConversation : null;
+      return {key:remote.key, ready:state?.ready, failed:state?.failed, items:state?.items || emptyHistory, metrics:state?.metrics || null};
+    }
+    const key = selectedThreadId();
+    const ready = key && key === window.__diyInputHistoryThreadId;
+    return {key, ready, items:ready ? window.__diyInputHistory || emptyHistory : emptyHistory,
+      metrics:ready ? window.__diyThreadMetrics : null};
+  }
+
+  function readRemoteBindings({hostId,threadId}) {
+    const usageKey = JSON.stringify({hostId,threadId});
+    const roots = [
+      document.querySelector('[data-app-action-sidebar-thread-active="true"]'),
+      document.querySelector('[data-app-action-sidebar-thread-row]'),
+      document.querySelector('[data-user-message-bubble]'),
+      visibleComposer()
+    ].filter(Boolean);
+    const fibers = new Set(), scopes = new Set(), families = new Set();
+    let client, usage;
+    const read = slot => {
+      const cell = slot?.value;
+      try { return typeof cell?.get === 'function' ? cell.get() : cell; }
+      catch { return null; }
+    };
+    for (const root of roots) {
+      for (let fiber=root[Object.keys(root).find(key=>key.startsWith('__reactFiber'))]; fiber && !fibers.has(fiber); fiber=fiber.return) {
+        fibers.add(fiber);
+        for (let dep=fiber.dependencies?.firstContext;dep;dep=dep.next) {
+          const value = dep.memoizedValue;
+          for (const entry of value instanceof Map ? value.values() : [value]) {
+            for (let scope=entry;scope && !scopes.has(scope);scope=scope.parent) {
+              scopes.add(scope);
+              for (const group of scope.familyBindings?.values?.() || []) {
+                if (!(group instanceof Map) || families.has(group)) continue;
+                families.add(group);
+                if (!client && group.has(hostId)) {
+                  const candidate = read(group.get(hostId));
+                  if (candidate?.hostId === hostId && typeof candidate.sendRequest === 'function'
+                    && typeof candidate.getThreadAccess === 'function') client = candidate;
+                }
+                if (!usage) {
+                  for (const [key,slot] of group) {
+                    if (key !== usageKey && (key?.hostId !== hostId || key?.threadId !== threadId)) continue;
+                    const candidate = read(slot);
+                    if (Number.isFinite(candidate?.last?.inputTokens) && Number.isFinite(candidate?.total?.totalTokens)) {
+                      usage = candidate;
+                      break;
+                    }
+                  }
+                }
+                if (client && usage) return {client,usage};
+              }
+            }
+          }
+        }
+      }
+    }
+    return {client,usage};
+  }
+
+  function remoteUsageMetrics(usage) {
+    const normalize = value => ({
+      total_tokens:value.totalTokens, input_tokens:value.inputTokens, output_tokens:value.outputTokens,
+      cached_input_tokens:value.cachedInputTokens, reasoning_output_tokens:value.reasoningOutputTokens
+    });
+    return {
+      total:normalize(usage.total), lastRequest:normalize(usage.last),
+      contextWindow:usage.modelContextWindow > 0 ? usage.modelContextWindow : null
+    };
+  }
+
+  function remoteHistoryItems(chat, turns) {
+    const items = [];
+    for (const turn of turns) {
+      for (const message of turn.items || []) {
+        if (message?.type === 'userMessage' && message.id) {
+          const content = Array.isArray(message.content) ? message.content : [];
+          const text = content.filter(part=>part.type === 'text').map(part=>part.text).filter(Boolean).join('\n').trim();
+          const files = content.flatMap(part=>{
+            if (part.type === 'localImage') return [String(part.path || 'image.png').split(/[\\/]/).pop()];
+            if (part.type === 'image') return ['image.png'];
+            return [];
+          });
+          const user = files.length ? '# Files mentioned by the user:\n\n' + files.map(name=>'## '+name).join('\n') + '\n\n## My request:\n'+text : text;
+          if (!user) continue;
+          items.push({id:chat.key+':'+message.id, nativeMessageId:message.id, user, assistant:'',
+            title:'第 '+(items.length+1)+' 条提问', time:turn.startedAt > 0 ? turn.startedAt*1000 : null});
+        } else if (message?.type === 'agentMessage' && typeof message.text === 'string' && items.length) {
+          const item = items[items.length-1];
+          item.assistant = [item.assistant,message.text].filter(Boolean).join('\n\n').slice(0,100000);
+        }
+      }
+    }
+    for (const item of items) item.text = '你：\n'+item.user+(item.assistant?'\n\nCodex：\n'+item.assistant:'');
+    return items;
+  }
+
+  async function readRemoteTurns(client,threadId,knownTurns,current) {
+    if (client.supportsPaginatedThreadHistory?.()) {
+      const pages = [], cursors = new Set();
+      let cursor;
+      try {
+        do {
+          const page = await client.sendRequest('thread/turns/list', {threadId,cursor,limit:32,itemsView:'full',sortDirection:'desc'});
+          if (!current()) return null;
+          if (!Array.isArray(page?.data)) throw new Error('Missing turn page');
+          pages.push(page.data);
+          cursor = page.nextCursor;
+          if (!cursor) return pages.flat().reverse();
+          const oldest = page.data.at(-1)?.id;
+          const overlap = oldest ? knownTurns.findIndex(turn=>turn.id === oldest) : -1;
+          if (overlap >= 0) return knownTurns.slice(0,overlap).concat(pages.flat().reverse());
+          if (cursor && cursors.has(cursor)) throw new Error('Repeated turn cursor');
+          if (cursor) cursors.add(cursor);
+        } while (cursor);
+      } catch { /* Older hosts can still provide full turns via thread/read. */ }
+    }
+    if (!current()) return null;
+    const result = await client.sendRequest('thread/read', {threadId,includeTurns:true});
+    if (!Array.isArray(result?.thread?.turns)) throw new Error('Missing remote history');
+    return result.thread.turns;
+  }
+
+  function refreshRemoteConversation() {
+    const chat = activeRemoteChat();
+    if (!chat) { remoteConversation = null; return; }
+    if (remoteConversation?.key !== chat.key) remoteConversation = {key:chat.key,items:emptyHistory,turns:[],nextPoll:0,nextHistory:0};
+    const state = remoteConversation;
+    const now = Date.now();
+    if (now < state.nextPoll) return;
+    state.nextPoll = now + 1800;
+    const {client,usage} = readRemoteBindings(chat);
+    if (usage) state.metrics = remoteUsageMetrics(usage);
+    if (!client || state.loading || now < state.nextHistory) {
+      if (!client && !state.ready) state.failed = true;
+      return;
+    }
+    state.loading = true;
+    const current = () => !disposed && remoteConversation === state && activeRemoteChat()?.key === state.key;
+    void readRemoteTurns(client,chat.threadId,state.turns,current).then(turns=>{
+      if (!turns || !current()) return;
+      state.turns = turns;
+      state.items = remoteHistoryItems(chat,turns);
+      state.ready = true;
+      state.failed = false;
+      state.nextHistory = Date.now() + (turns.at(-1)?.status === 'inProgress' ? 6500 : 18000);
+    },()=>{
+      if (!current()) return;
+      state.failed = true;
+      state.nextHistory = Date.now() + 8000;
+    }).finally(()=>{
+      state.loading = false;
+      if (current()) { mountInputHistory(); renderThreadMetrics(); }
+    });
+  }
   let historyJumpRequest = 0;
   let historyHighlight;
   function historyQuestion(value) {
@@ -513,7 +686,7 @@
     const surface = mainContentSurface();
     // Capture the card state before a delayed native reveal or a second click.
     const text = historyQuestionText(item.user);
-    const history = window.__diyInputHistory || [];
+    const history = currentConversationData().items;
     const occurrences = history.filter(entry => historyQuestionText(entry.user) === text);
     const occurrence = occurrences.findIndex(entry => entry.id === item.id);
     const bubbles = '[data-user-message-bubble], [data-message-author-role="user"]';
@@ -550,7 +723,8 @@
     // The native rail can materialize older turns that have no message bubble yet.
     const rail = surface?.querySelector('[data-thread-user-message-navigation-rail-list]');
     const model = rail && props(rail, value => Array.isArray(value.items) && value.items.some(entry => typeof entry?.getLabel === 'function'));
-    const native = text && model && choose(model.items.filter(entry => historyQuestionText(entry.getLabel?.()) === text));
+    const byMessageId = model?.items.find(entry=>item.nativeMessageId && (entry.id === item.nativeMessageId || entry.id?.endsWith(':'+item.nativeMessageId)));
+    const native = byMessageId || (text && model && choose(model.items.filter(entry => historyQuestionText(entry.getLabel?.()) === text)));
     if (native) {
       const key = CSS.escape(native.id);
       const selector = '[data-content-search-unit-key="' + key + '"]';
@@ -575,8 +749,16 @@
   function currentProjectThreadIds(){const active=document.querySelector('[data-app-action-sidebar-thread-active="true"]'),group=active?.closest('div[data-sidebar-project-kind]'),header=group?.querySelector('[data-app-action-sidebar-project-row]'),id=header?.getAttribute('data-app-action-sidebar-project-id'),nativeGroup=id?props(header,p=>p.group?.projectId===id)?.group:null;return [...new Set((nativeGroup?.threadKeys||[]).map(key=>String(key).replace(/^local:/,'')).filter(Boolean))];}
   function mountInputHistory(){
     if(!rightPanelEnabled||historyCollapsed)return;
-    const current=currentHistoryThreadId(),source=window.__diyInputHistoryThreadId||'',items=current&&source===current?(window.__diyInputHistory||[]).filter(item=>item?.id).slice().reverse():[],signature=JSON.stringify([current,source,items.map(item=>[item.id,item.current,item.time,item.title,item.user.length,item.assistant?.length||0,item.user.slice(0,120),item.assistant?.slice(0,120)])]);if(signature===historySignature)return;historySignature=signature;historyBody.replaceChildren();historyBody.scrollTop=0;
-    if(!items.length){historyTitle.textContent=L(current&&source!==current?'当前会话 · 正在读取历史…':'当前会话 · 暂无历史提问');const empty=document.createElement('div');empty.textContent=L(current&&source!==current?'正在读取当前会话历史…':'当前会话暂无历史提问');empty.style.cssText='padding:8px;opacity:.55;';historyBody.append(empty);return;}
+    const {key:current,ready,failed,items:history} = currentConversationData();
+    const items = history.filter(item=>item?.id).reverse();
+    const signature = JSON.stringify([current,ready,failed,items.map(item=>[item.id,item.current,item.time,item.title,item.user.length,item.assistant?.length||0,item.user.slice(0,120),item.assistant?.slice(0,120)])]);
+    if(signature===historySignature)return;historySignature=signature;historyBody.replaceChildren();historyBody.scrollTop=0;
+    if(!items.length){
+      const message = failed ? (uiLanguage==='en'?'Remote history is unavailable. Retrying…':'暂时无法读取远程历史，正在重试…')
+        : L(current&&!ready?'正在读取当前会话历史…':'当前会话暂无历史提问');
+      historyTitle.textContent=L('当前会话 · ')+message;
+      const empty=document.createElement('div');empty.textContent=message;empty.style.cssText='padding:8px;opacity:.55;';historyBody.append(empty);return;
+    }
     historyTitle.textContent=L('当前会话 · ')+items.length+L(' 条历史提问');
     for(const item of items){const card=document.createElement('div');card.draggable=true;card.tabIndex=0;card.dataset.historyTurnId=item.id;card.setAttribute('role','button');card.setAttribute('aria-label',L('定位历史提问：')+item.title);card.title=L('单击定位当前会话中的这条提问；拖到输入框可引用提问和 Codex 回复');card.style.cssText='position:relative;box-sizing:border-box;flex:0 0 148px;width:100%;height:148px;max-height:148px;min-width:0;padding:9px 10px;overflow:hidden;contain:paint;border:1px solid '+(item.current?'var(--codex-theme-accent-color,var(--color-accent,Highlight))':'color-mix(in srgb,currentColor 15%,transparent)')+';border-radius:9px;background:'+(item.current?'color-mix(in srgb,var(--codex-theme-accent-color,var(--color-accent,Highlight)) 9%,var(--color-background))':'color-mix(in srgb,currentColor 3%,transparent)')+';box-shadow:0 1px 3px rgba(0,0,0,.12);cursor:pointer;user-select:none;transition:background-color .12s,border-color .12s,box-shadow .12s;';
       const meta=document.createElement('div');meta.style.cssText='display:flex;align-items:center;gap:6px;margin-bottom:6px;';const title=document.createElement('strong');title.textContent=item.title;title.style.cssText='min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;';meta.append(title);if(item.current){const badge=document.createElement('span');badge.textContent=L('当前');badge.style.cssText='flex:0 0 auto;padding:1px 5px;border-radius:8px;background:var(--codex-theme-accent-color,var(--color-accent,Highlight));color:var(--color-text-on-accent,CanvasText);font-size:9px;line-height:1.5;';meta.append(badge);}
@@ -1046,6 +1228,7 @@
   }
   function mountPanel(){
     if(disposed)return;performanceStats.uiRefreshes++;
+    refreshRemoteConversation();
     if(!nativeClient&&!runtimeConnecting)void connectRuntime();
     if(window.__diySidebarSnapshotReady!==true){mountInputHistoryPanel();return;}
     const source=window.__diySidebarRecent||[],catalog=window.__diySidebarProjects||[];seedUsage(source,catalog);
