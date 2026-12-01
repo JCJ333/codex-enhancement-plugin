@@ -1,0 +1,9 @@
+*.log
+*.bak
+*.sqlite*
+.env*
+launcher.config
+usage-private.json
+backups/
+node_modules/
+
