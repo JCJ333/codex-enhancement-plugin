@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='0.4.34.2-local.15', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='0.4.34.2-local.18', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
   if(window[KEY]?.version===VERSION)return;
   const previousEnabled=window[KEY]?.enabled;
   const previousActiveId=window[KEY]?.getActiveThreadId?.()||null;
@@ -570,7 +570,7 @@
           });
           const user = files.length ? '# Files mentioned by the user:\n\n' + files.map(name=>'## '+name).join('\n') + '\n\n## My request:\n'+text : text;
           if (!user) continue;
-          items.push({id:chat.key+':'+message.id, nativeMessageId:message.id, user, assistant:'',
+          items.push({id:chat.key+':'+message.id, nativeMessageId:message.id, nativeTurnId:turn.id, user, assistant:'',
             title:'第 '+(items.length+1)+' 条提问', time:turn.startedAt > 0 ? turn.startedAt*1000 : null});
         } else if (message?.type === 'agentMessage' && typeof message.text === 'string' && items.length) {
           const item = items[items.length-1];
@@ -640,7 +640,8 @@
       if (current()) { mountInputHistory(); renderThreadMetrics(); }
     });
   }
-  let historyJumpRequest = 0;
+  let historyJumpRequest;
+  let historyJumpThread;
   let historyHighlight;
   function historyQuestion(value) {
     let body = typeof value === 'string' ? value.trim() : '';
@@ -679,19 +680,71 @@
     return question.matchText ?? question.text;
   }
 
+  function historySearchSource(transcript) {
+    for (let fiber = transcript?.[Object.keys(transcript).find(key => key.startsWith('__reactFiber'))];
+      fiber; fiber = fiber.return) {
+      // The transcript owns this source even when the floating navigation rail is absent.
+      if (!('isDefaultContentSearchController' in (fiber.memoizedProps || {}))) continue;
+      let source, persisted;
+      for (let state = fiber.memoizedState; state; state = state.next) {
+        const value = state.memoizedState;
+        const rows = Array.isArray(value) ? value : Array.isArray(value?.data) ? value.data : [value];
+        for (const row of rows) {
+          for (const candidate of Array.isArray(row) ? row : [row]) {
+            const value = candidate?.current?.source || candidate?.current || candidate;
+            if (typeof value?.search !== 'function') continue;
+            if (value.domain === 'conversation' && typeof value.contextId === 'string'
+                && typeof value.ensureVisible === 'function') source = value;
+            if (typeof value.prepareMatchForNavigation === 'function') persisted = value;
+          }
+        }
+      }
+      if (source) return {source, persisted};
+    }
+    return null;
+  }
+
+  function historySearchTerms(question) {
+    const parts = question.text.split(/[。！？!?，,·\n]+/).map(part => part.trim()).filter(Boolean);
+    const first = parts[0];
+    if (!first) return [];
+    return [...new Set([first.slice(0, 24), first.slice(0, 12), ...parts.slice(1, 3).map(part => part.slice(0, 24))])];
+  }
+
+  async function waitForHistoryNavigation(signal, navigate) {
+    signal.throwIfAborted();
+    let onAbort;
+    const cancelled = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, {once:true});
+    });
+    try {
+      return await Promise.race([navigate(), cancelled]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   async function focusHistoryTurn(item, card) {
-    const request = ++historyJumpRequest;
-    const thread = currentHistoryThreadId();
-    const current = () => request === historyJumpRequest && !disposed && currentHistoryThreadId() === thread;
+    historyJumpRequest?.abort();
+    const request = historyJumpRequest = new AbortController();
+    const thread = historyJumpThread = currentHistoryThreadId();
+    const current = () => !request.signal.aborted && !disposed && currentHistoryThreadId() === thread;
     const surface = mainContentSurface();
-    // Capture the card state before a delayed native reveal or a second click.
-    const text = historyQuestionText(item.user);
+    const transcript = surface?.querySelector('[data-thread-find-target="conversation"]');
+    const question = historyQuestion(item.user);
+    const text = question.matchText ?? question.text;
     const history = currentConversationData().items;
     const occurrences = history.filter(entry => historyQuestionText(entry.user) === text);
-    const occurrence = occurrences.findIndex(entry => entry.id === item.id);
     const bubbles = '[data-user-message-bubble], [data-message-author-role="user"]';
-    function choose(matches) {
-      if (!matches.length || occurrence < 0 || matches.length !== occurrences.length) return null;
+    const unitKey = 'data-content-search-unit-key';
+    const hidden = '[hidden],[inert],[aria-hidden="true"],#diy-input-history';
+    const messageId = item.nativeMessageId;
+    const turnId = item.nativeTurnId;
+    const matchesId = key => messageId && (key === messageId || key?.endsWith(':'+messageId));
+    function choose(matches, expected = occurrences) {
+      const occurrence = expected.findIndex(entry => entry.id === item.id);
+      if (occurrence < 0 || matches.length !== expected.length) return null;
       return matches[occurrence];
     }
     function feedback(message) {
@@ -709,49 +762,112 @@
       ], {duration:1800});
       feedback('');
     }
-    function mountedMatch() {
-      if (!surface || !text) return null;
-      const matches = [...surface.querySelectorAll(bubbles)].filter(node =>
-        !node.closest('[hidden],[inert],[aria-hidden="true"],#diy-input-history') &&
-        !node.parentElement?.closest(bubbles) &&
-        [node.innerText,node.textContent].some(value => historyQuestionText(value) === text));
-      return choose(matches);
+    function mountedUnit(selector) {
+      if (!surface?.isConnected) return null;
+      const units = [...(transcript || surface).querySelectorAll(selector)].filter(node =>
+        !node.closest(hidden) && node.getBoundingClientRect().height > 0);
+      if (units.length !== 1) return null;
+      return units[0].querySelector(bubbles) || units[0];
     }
-    const found = mountedMatch();
+    function mountedById() {
+      if (!messageId) return null;
+      const key = CSS.escape(messageId);
+      return mountedUnit('[data-history-message-id="'+key+'"], ['+unitKey+'="'+key+'"], ['+unitKey+'$=":'+key+'"]');
+    }
+    function mountedMatch(turnKey) {
+      const exact = mountedById();
+      if (exact) return exact;
+      if (!surface || !text) return null;
+      const expected = turnKey && turnId ? occurrences.filter(entry => entry.nativeTurnId === turnId) : occurrences;
+      const matches = [...(transcript || surface).querySelectorAll(bubbles)].filter(node =>
+        !node.closest(hidden) &&
+        !node.parentElement?.closest(bubbles) &&
+        (!turnKey || ['data-content-search-turn-key','data-turn-key'].some(attribute =>
+          node.closest('['+attribute+']')?.getAttribute(attribute) === turnKey)) &&
+        [node.innerText,node.textContent].some(value => historyQuestionText(value) === text));
+      return choose(matches, expected);
+    }
+    async function highlightWhenMounted(find, signal) {
+      for (let count = 0; current() && !signal.aborted && count < 40; count++) {
+        const target = find();
+        if (target) { highlight(target); return true; }
+        await new Promise(resolve => setTimeout(resolve, 75));
+      }
+      return false;
+    }
+    const findButton = card.querySelector('[data-diy-history-find]');
+    if (findButton) findButton.hidden = true;
+    const found = mountedById() || ((!turnId || !messageId) && mountedMatch());
     if (found) { highlight(found); return; }
 
-    // The native rail can materialize older turns that have no message bubble yet.
+    const navigation = turnId && messageId && historySearchSource(transcript);
+    const terms = historySearchTerms(question);
+    if (navigation && terms.length) {
+      const {source,persisted} = navigation;
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10000)]);
+      feedback(uiLanguage === 'en' ? 'Locating…' : '正在定位…');
+      const clearFeedback = () => feedback('');
+      request.signal.addEventListener('abort', clearFeedback, {once:true});
+      try {
+        for (const query of terms) {
+          if (!current() || signal.aborted) break;
+          const parameters = {domain:source.domain, contextId:source.contextId, query};
+          // The combined search can replace a history match with an in-memory match without a cursor.
+          const historical = persisted && await waitForHistoryNavigation(signal, () => persisted.search(parameters, {signal}));
+          const result = historical ?? await waitForHistoryNavigation(signal, () => source.search(parameters, {signal}));
+          if (!current() || signal.aborted) break;
+          const match = result?.matches?.find(({location}) => location?.contextId === source.contextId
+            && location.domain === source.domain && location.turnKey === turnId
+            && location.unitId === messageId && (!historical || location.turnCursor != null));
+          if (!match) continue;
+          await waitForHistoryNavigation(signal, () => source.ensureVisible(match.location, {signal}));
+          if (await highlightWhenMounted(mountedById, signal)) return;
+          break;
+        }
+      } catch { /* Older clients can still use the prompt rail. */ }
+      finally { request.signal.removeEventListener('abort', clearFeedback); }
+      if (!current()) return;
+    }
+
+    // Older clients can reveal messages through the original prompt rail.
     const rail = surface?.querySelector('[data-thread-user-message-navigation-rail-list]');
     const model = rail && props(rail, value => Array.isArray(value.items) && value.items.some(entry => typeof entry?.getLabel === 'function'));
-    const byMessageId = model?.items.find(entry=>item.nativeMessageId && (entry.id === item.nativeMessageId || entry.id?.endsWith(':'+item.nativeMessageId)));
-    const native = byMessageId || (text && model && choose(model.items.filter(entry => historyQuestionText(entry.getLabel?.()) === text)));
+    const exact = model?.items.find(entry => matchesId(entry.id) || matchesId(entry.bookmarkId));
+    const byText = !exact && text && model && choose(model.items.filter(entry => historyQuestionText(entry.getLabel?.()) === text));
+    // An unloaded turn can have a blank preview and a temporary key ending in ":0:user".
+    const placeholder = turnId && model?.items.find(entry => entry.turnKey === turnId && entry.isLoaded === false);
+    const native = exact || byText || placeholder;
     if (native) {
       const key = CSS.escape(native.id);
-      const selector = '[data-content-search-unit-key="' + key + '"]';
       const button = rail.querySelector('[data-thread-user-message-navigation-item-id="' + key + '"]');
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(9000)]);
       feedback(uiLanguage === 'en' ? 'Locating…' : '正在定位…');
       try {
-        if (button) button.click();
-        else if (typeof model.onRevealItem === 'function') {
-          await model.onRevealItem(native, AbortSignal.timeout(4000));
-        }
-        for (let count=0; current() && count<40; count++) {
-          const unit = surface.querySelector(selector);
-          const target = unit?.querySelector(bubbles) || unit || mountedMatch();
-          if (target) { highlight(target); return; }
-          await new Promise(resolve => setTimeout(resolve, 75));
+        if (typeof model.onRevealItem === 'function') {
+          const reveal = native.isLoaded === false && messageId && native.turnKey
+            ? {...native,id:native.turnKey+':'+messageId} : native;
+          await waitForHistoryNavigation(signal, () => model.onRevealItem(reveal, signal));
+        } else {
+          button?.click();
         }
       } catch { /* A version change can invalidate the native navigation item. */ }
+      if (await highlightWhenMounted(() => (native.isLoaded !== false && mountedUnit('['+unitKey+'="'+key+'"]'))
+          || mountedMatch(native.turnKey) || mountedMatch(), signal)) return;
     }
-    if (current()) feedback(uiLanguage === 'en' ? 'Message not located' : '未能定位原文');
+    if (!current()) return;
+    const fallback = mountedMatch(turnId) || ((!messageId || !turnId) && mountedMatch());
+    if (fallback) { highlight(fallback); return; }
+    feedback(uiLanguage === 'en' ? 'Message not located' : '未能定位原文');
+    if (findButton && terms.length) findButton.hidden = false;
   }
 
   function currentProjectThreadIds(){const active=document.querySelector('[data-app-action-sidebar-thread-active="true"]'),group=active?.closest('div[data-sidebar-project-kind]'),header=group?.querySelector('[data-app-action-sidebar-project-row]'),id=header?.getAttribute('data-app-action-sidebar-project-id'),nativeGroup=id?props(header,p=>p.group?.projectId===id)?.group:null;return [...new Set((nativeGroup?.threadKeys||[]).map(key=>String(key).replace(/^local:/,'')).filter(Boolean))];}
   function mountInputHistory(){
+    if (historyJumpThread !== currentHistoryThreadId()) historyJumpRequest?.abort();
     if(!rightPanelEnabled||historyCollapsed)return;
     const {key:current,ready,failed,items:history} = currentConversationData();
     const items = history.filter(item=>item?.id).reverse();
-    const signature = JSON.stringify([current,ready,failed,items.map(item=>[item.id,item.current,item.time,item.title,item.user.length,item.assistant?.length||0,item.user.slice(0,120),item.assistant?.slice(0,120)])]);
+    const signature = JSON.stringify([current,ready,failed,items.map(item=>[item.id,item.nativeMessageId,item.nativeTurnId,item.current,item.time,item.title,item.user.length,item.assistant?.length||0,item.user.slice(0,120),item.assistant?.slice(0,120)])]);
     if(signature===historySignature)return;historySignature=signature;historyBody.replaceChildren();historyBody.scrollTop=0;
     if(!items.length){
       const message = failed ? (uiLanguage==='en'?'Remote history is unavailable. Retrying…':'暂时无法读取远程历史，正在重试…')
@@ -763,6 +879,28 @@
     for(const item of items){const card=document.createElement('div');card.draggable=true;card.tabIndex=0;card.dataset.historyTurnId=item.id;card.setAttribute('role','button');card.setAttribute('aria-label',L('定位历史提问：')+item.title);card.title=L('单击定位当前会话中的这条提问；拖到输入框可引用提问和 Codex 回复');card.style.cssText='position:relative;box-sizing:border-box;flex:0 0 148px;width:100%;height:148px;max-height:148px;min-width:0;padding:9px 10px;overflow:hidden;contain:paint;border:1px solid '+(item.current?'var(--codex-theme-accent-color,var(--color-accent,Highlight))':'color-mix(in srgb,currentColor 15%,transparent)')+';border-radius:9px;background:'+(item.current?'color-mix(in srgb,var(--codex-theme-accent-color,var(--color-accent,Highlight)) 9%,var(--color-background))':'color-mix(in srgb,currentColor 3%,transparent)')+';box-shadow:0 1px 3px rgba(0,0,0,.12);cursor:pointer;user-select:none;transition:background-color .12s,border-color .12s,box-shadow .12s;';
       const meta=document.createElement('div');meta.style.cssText='display:flex;align-items:center;gap:6px;margin-bottom:6px;';const title=document.createElement('strong');title.textContent=item.title;title.style.cssText='min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;';meta.append(title);if(item.current){const badge=document.createElement('span');badge.textContent=L('当前');badge.style.cssText='flex:0 0 auto;padding:1px 5px;border-radius:8px;background:var(--codex-theme-accent-color,var(--color-accent,Highlight));color:var(--color-text-on-accent,CanvasText);font-size:9px;line-height:1.5;';meta.append(badge);}
       const question = historyQuestion(item.user);
+      const find = document.createElement('button');
+      find.type = 'button';
+      find.hidden = true;
+      find.dataset.diyHistoryFind = '';
+      find.textContent = uiLanguage === 'en' ? 'Find in chat' : '在对话中查找';
+      find.style.cssText = 'flex:0 0 auto;padding:2px 5px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:5px;color:inherit;font-size:10px;cursor:pointer;';
+      const searchTerm = historySearchTerms(question)[0];
+      if (searchTerm) {
+        find.title = (uiLanguage === 'en' ? 'Copy a search phrase for Ctrl+F' : '复制关键词，按 Ctrl+F 查找') + ' · ' + searchTerm;
+        find.onkeydown = event => event.stopPropagation();
+        find.onclick = async event => {
+          event.stopPropagation();
+          try {
+            await navigator.clipboard.writeText(searchTerm);
+            title.textContent = uiLanguage === 'en' ? 'Copied · Ctrl+F to find' : '关键词已复制 · Ctrl+F 查找';
+          } catch {
+            title.textContent = 'Ctrl+F · ' + searchTerm;
+            title.title = title.textContent;
+          }
+        };
+        meta.append(find);
+      }
       const userLabel=document.createElement('div');userLabel.textContent=[L('你'), question.filesLabel].filter(Boolean).join(' · ');userLabel.style.cssText='font-size:10px;font-weight:600;opacity:.65;';
       const userExcerpt=document.createElement('div');userExcerpt.textContent=question.text || (question.filesLabel ? '' : L('暂无可预览的用户输入'));userExcerpt.style.cssText='display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;max-width:100%;max-height:2.84em;overflow:hidden;line-height:1.42;overflow-wrap:anywhere;word-break:break-word;white-space:normal;';
       const assistantLabel=document.createElement('div');assistantLabel.textContent='Codex';assistantLabel.style.cssText='margin-top:5px;font-size:10px;font-weight:600;opacity:.65;';

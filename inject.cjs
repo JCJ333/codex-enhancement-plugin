@@ -58,10 +58,36 @@ function readConversationHistory(file,task){
         collectThreadMetrics(cached.metrics,entry);
         cached.dashboard ||= dashboard.createSession();
         dashboard.collect(cached.dashboard,entry,cached.active?.sequence ?? null);
-        if(cached.dashboard.active && messageText(entry,'user')) {
-          dashboard.turn(cached.dashboard,cached.dashboard.active).question=cached.count;
+        const payload = entry.payload;
+        if (entry.type === 'event_msg' && ['task_started', 'task_complete'].includes(payload?.type)) {
+          cached.pendingUser = null;
+          cached.nativeTurnId = payload.type === 'task_started' ? payload.turn_id : null;
         }
-        const user=messageText(entry,'user');if(user){const turn={id:entry.payload?.id||entry.timestamp+'-'+cached.count,user:user.slice(0,50000),assistant:'',task,time:Date.parse(entry.timestamp)||Date.now(),sequence:cached.count++};cached.items.push(turn);cached.active=turn;continue;}
+        if (entry.type === 'turn_context' && payload?.turn_id) cached.nativeTurnId = payload.turn_id;
+        if (entry.type === 'event_msg' && payload?.type === 'item_completed' && payload.item?.type === 'UserMessage') {
+          const pending = cached.pendingUser;
+          cached.pendingUser = null;
+          const content = Array.isArray(payload.item.content) ? payload.item.content : [];
+          const nativeText = content.filter(part => part?.type === 'text').map(part => part.text).join('\n').trim();
+          if (pending && payload.item.id && payload.turn_id && (!pending.turn.nativeTurnId || pending.turn.nativeTurnId === payload.turn_id)
+              && nativeText && pending.user.includes(nativeText)) {
+            pending.turn.nativeMessageId = payload.item.id;
+            pending.turn.nativeTurnId = payload.turn_id;
+          }
+        }
+        if (entry.type === 'response_item' && payload?.type === 'message' && payload.role === 'user') {
+          cached.pendingUser = null;
+          const user = messageText(entry, 'user');
+          if (!user) continue;
+          if (cached.dashboard.active) dashboard.turn(cached.dashboard,cached.dashboard.active).question = cached.count;
+          const turn = {id:payload.id || entry.timestamp+'-'+cached.count, user:user.slice(0,50000), assistant:'', task,
+            time:Date.parse(entry.timestamp) || Date.now(), sequence:cached.count++,
+            nativeTurnId:payload.internal_chat_message_metadata_passthrough?.turn_id || cached.nativeTurnId};
+          cached.items.push(turn);
+          cached.active = turn;
+          cached.pendingUser = {turn,user};
+          continue;
+        }
         const assistant=messageText(entry,'assistant');if(assistant&&cached.active){cached.active.assistant=(cached.active.assistant?cached.active.assistant+'\n\n':'')+assistant;cached.active.assistant=cached.active.assistant.slice(0,100000);}
       }
       cached.size=stat.size;cached.lastUsed=Date.now();
@@ -74,7 +100,9 @@ function inputHistorySnapshot(db,threadId,resolveProject,projectless){
   const active=db.prepare(`SELECT id,cwd,project_id FROM threads WHERE id = ? AND archived = 0 AND ${USER_THREAD_FILTER} LIMIT 1`).get(threadId);if(!active)return {};
   const activeProject=resolveProject(active),row=db.prepare(`SELECT id,name,title,cwd,project_id,rollout_path,COALESCE(updated_at_ms,updated_at * 1000) AS time FROM threads WHERE id = ? AND archived = 0 AND ${USER_THREAD_FILTER} AND rollout_path IS NOT NULL LIMIT 1`).get(threadId);if(!row?.rollout_path)return {};
   const turns=readConversationHistory(row.rollout_path,row.name||row.title||'未命名会话').filter(turn=>turn&&typeof turn.user==='string'&&turn.user.trim());
-  const items=turns.map((turn,index)=>({id:threadId+':turn:'+index,title:'第 '+(index+1)+' 条提问',project:activeProject?.name||'未分类',current:false,time:turn.time,user:turn.user||'',assistant:turn.assistant||'',text:'你：\n'+(turn.user||'')+(turn.assistant?'\n\nCodex：\n'+turn.assistant:'')}));
+  const items=turns.map((turn,index)=>({id:threadId+':turn:'+index,title:'第 '+(index+1)+' 条提问',project:activeProject?.name||'未分类',
+    nativeMessageId:turn.nativeMessageId,nativeTurnId:turn.nativeTurnId,
+    current:false,time:turn.time,user:turn.user||'',assistant:turn.assistant||'',text:'你：\n'+(turn.user||'')+(turn.assistant?'\n\nCodex：\n'+turn.assistant:'')}));
   if(conversationHistoryCache.size>100){const retained=[...conversationHistoryCache].sort((a,b)=>(b[1].lastUsed||0)-(a[1].lastUsed||0)).slice(0,100);conversationHistoryCache.clear();for(const [file,value]of retained)conversationHistoryCache.set(file,value);}
   const m = conversationHistoryCache.get(row.rollout_path)?.metrics;
   const session=conversationHistoryCache.get(row.rollout_path)?.dashboard;
