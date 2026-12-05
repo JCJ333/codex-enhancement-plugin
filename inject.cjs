@@ -44,7 +44,7 @@ function messageText(entry,role){
   const p=entry?.payload;if(entry?.type!=='response_item'||p?.type!=='message'||p.role!==role)return '';
   const types=role==='user'?new Set(['input_text','text']):new Set(['output_text','text']);
   const text=(p.content||[]).filter(c=>types.has(c.type)).map(c=>c.text||'').join('\n').trim();
-  if(role==='user'&&/^(<environment_context>|<permissions instructions>|<collaboration_mode>|<apps_instructions>|<plugins_instructions>|<skills_instructions>|<app-context>|# AGENTS\.md instructions|Another language model started)/i.test(text))return '';
+  if(role==='user'&&/^(<environment_context>|<external_codex_apps_open_page>|<permissions instructions>|<collaboration_mode>|<apps_instructions>|<plugins_instructions>|<skills_instructions>|<app-context>|# AGENTS\.md instructions|Another language model started)/i.test(text))return '';
   return text;
 }
 function readConversationHistory(file,task){

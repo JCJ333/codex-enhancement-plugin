@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='0.4.34.2-local.18', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='0.4.34.2-local.19', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
   if(window[KEY]?.version===VERSION)return;
   const previousEnabled=window[KEY]?.enabled;
   const previousActiveId=window[KEY]?.getActiveThreadId?.()||null;
@@ -731,7 +731,9 @@
     const thread = historyJumpThread = currentHistoryThreadId();
     const current = () => !request.signal.aborted && !disposed && currentHistoryThreadId() === thread;
     const surface = mainContentSurface();
-    const transcript = surface?.querySelector('[data-thread-find-target="conversation"]');
+    // Inactive Codex tabs can leave a transcript mounted in the same main surface.
+    const transcript = [...(surface?.querySelectorAll('[data-thread-find-target="conversation"]') || [])]
+      .find(liveContentElement);
     const question = historyQuestion(item.user);
     const text = question.matchText ?? question.text;
     const history = currentConversationData().items;
@@ -830,7 +832,8 @@
     }
 
     // Older clients can reveal messages through the original prompt rail.
-    const rail = surface?.querySelector('[data-thread-user-message-navigation-rail-list]');
+    const rail = [...(surface?.querySelectorAll('[data-thread-user-message-navigation-rail-list]') || [])]
+      .find(liveContentElement);
     const model = rail && props(rail, value => Array.isArray(value.items) && value.items.some(entry => typeof entry?.getLabel === 'function'));
     const exact = model?.items.find(entry => matchesId(entry.id) || matchesId(entry.bookmarkId));
     const byText = !exact && text && model && choose(model.items.filter(entry => historyQuestionText(entry.getLabel?.()) === text));
