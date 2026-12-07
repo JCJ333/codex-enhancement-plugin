@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='0.4.34.2-local.19', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='0.4.34.2-local.20', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
   if(window[KEY]?.version===VERSION)return;
   const previousEnabled=window[KEY]?.enabled;
   const previousActiveId=window[KEY]?.getActiveThreadId?.()||null;
@@ -1320,7 +1320,16 @@
     return content.sort((a,b)=>b.getBoundingClientRect().height-a.getBoundingClientRect().height)[0]||[...document.querySelectorAll('main[data-app-shell-main-surface],main')].find(liveContentElement)||null;
   }
   function mountInputHistoryPanel(){
-    if(!rightPanelEnabled){historyContainer.remove();historyExpandButton.remove();mountHistoryControls(false);syncOutputPanelRightBridge();return;}
+    const pathname = findViewRouter()?.state?.location?.pathname || location.pathname;
+    const settingsOpen = /^\/settings(?:\/|$)/.test(pathname);
+    if (!rightPanelEnabled || settingsOpen) {
+      if (settingsOpen) historyJumpRequest?.abort();
+      historyContainer.remove();
+      historyExpandButton.remove();
+      mountHistoryControls(false, settingsOpen);
+      syncOutputPanelRightBridge();
+      return;
+    }
     const main=mainContentSurface();
      if(!main?.parentElement){historyContainer.remove();historyExpandButton.remove();mountHistoryControls(false);syncOutputPanelRightBridge();return;}
     if(historyCollapsed){historyContainer.remove();mountHistoryControls(false,true);if(historyExpandButton.parentElement!==document.body)document.body.append(historyExpandButton);syncOutputPanelRightBridge();return;}
