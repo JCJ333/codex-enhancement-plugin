@@ -136,7 +136,7 @@ try {
         $shortcut.Arguments = ''
         $shortcut.WorkingDirectory = $installDir
         $shortcut.Description = 'Codex Enhancement Plugin ' + $packageVersion
-        $shortcut.IconLocation = $officialExe + ',0'
+        $shortcut.IconLocation = $shortcut.TargetPath + ',0'
         $shortcut.Save()
     }
 
