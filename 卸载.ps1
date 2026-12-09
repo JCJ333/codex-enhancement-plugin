@@ -1,22 +1,60 @@
-﻿$ErrorActionPreference='Stop'
+﻿[CmdletBinding()]
+param([switch]$CheckOnly)
+
+$ErrorActionPreference = 'Stop'
 try {
-    $targetDir=[IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'CodexEnhancementPlugin'))
-    if([IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') -ne $targetDir.TrimEnd('\')){throw '请运行安装目录 %LOCALAPPDATA%\CodexEnhancementPlugin 中的卸载程序。'}
-    if(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue){throw '请先完全退出 Codex。'}
-    $shell=New-Object -ComObject WScript.Shell
-    foreach($entry in @(@{Path=(Join-Path ([Environment]::GetFolderPath('Desktop')) 'Codex Enhancement Plugin.lnk');Backup='desktop-original.lnk'},@{Path=(Join-Path ([Environment]::GetFolderPath('Programs')) 'Codex Enhancement Plugin.lnk');Backup='start-original.lnk'})){
-        if(Test-Path -LiteralPath $entry.Path){
-            if($shell.CreateShortcut($entry.Path).TargetPath -eq (Join-Path $targetDir 'CodexEnhancementPlugin.exe')){
-                Remove-Item -LiteralPath $entry.Path
-                $backup=Join-Path $targetDir $entry.Backup
-                if(Test-Path -LiteralPath $backup){Copy-Item -LiteralPath $backup -Destination $entry.Path;Remove-Item -LiteralPath $backup}
-            }
+    $markerName = '.codex-enhancement-install'
+    $targetDir = Join-Path $PSScriptRoot 'installed'
+    if ((Split-Path -Leaf $PSScriptRoot) -eq 'installed' -and
+        (Test-Path -LiteralPath (Join-Path $PSScriptRoot $markerName) -PathType Leaf)) {
+        $targetDir = $PSScriptRoot
+    }
+
+    if (-not (Test-Path -LiteralPath $targetDir)) {
+        Write-Output '当前目录下没有已安装的增强插件。'
+        exit 0
+    }
+    $directory = Get-Item -LiteralPath $targetDir -Force
+    $markerPath = Join-Path $targetDir $markerName
+    if (-not $directory.PSIsContainer -or $directory.FullName -ne [IO.Path]::GetFullPath($targetDir) -or
+        ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        -not (Test-Path -LiteralPath $markerPath -PathType Leaf) -or
+        (Get-Content -LiteralPath $markerPath -Raw) -ne 'CodexEnhancementPlugin') {
+        throw "无法确认是插件安装目录：$targetDir"
+    }
+    if (Get-ChildItem -LiteralPath $targetDir -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) {
+        throw "安装目录中存在链接或重解析点：$targetDir"
+    }
+
+    $shortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'Codex Enhancement Plugin.lnk'
+    $launcherPath = Join-Path $targetDir 'CodexEnhancementPlugin.exe'
+    $ownsShortcut = (Test-Path -LiteralPath $shortcutPath -PathType Leaf) -and
+        ((New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath).TargetPath -eq $launcherPath)
+    if ($CheckOnly) {
+        Write-Output "UNINSTALL_CHECK_OK path=$targetDir startMenuLink=$ownsShortcut"
+        exit 0
+    }
+
+    $injectPattern = '(?:^|\s)"?' + [regex]::Escape((Join-Path $targetDir 'inject.cjs')) + '"?\s+\d+\s*$'
+    Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+        Where-Object { $_.CommandLine -match $injectPattern } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction Stop }
+
+    if ($ownsShortcut) {
+        $backup = Join-Path $targetDir 'start-original.lnk'
+        if (Test-Path -LiteralPath $backup -PathType Leaf) {
+            Copy-Item -LiteralPath $backup -Destination $shortcutPath -Force
+        } else {
+            Remove-Item -LiteralPath $shortcutPath
         }
     }
-    foreach($name in @('CodexEnhancementPlugin.exe','Launcher.cs','launcher.config','sidebar-toggle.js','inject.cjs','native-list-loader.cjs','dashboard-data.cjs','dashboard-ui.js','dashboard.css','package.json','安装.cmd','安装.ps1','Install-CodexEnhancementPlugin.ps1','verify-live-update.cjs','SHA256SUMS.txt','卸载.cmd','README.md','probe.log','卸载.ps1')){
-        $file=Join-Path $targetDir $name
-        if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file -Force}
+    if ((Get-Location).Provider.Name -eq 'FileSystem' -and
+        ([IO.Path]::GetFullPath((Get-Location).Path) + '\').StartsWith($targetDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        Set-Location -LiteralPath (Split-Path -Parent $targetDir)
     }
-    Write-Host '卸载完成，原快捷方式已恢复，Codex 和聊天数据保留。' -ForegroundColor Green
-} catch {Write-Host $_.Exception.Message -ForegroundColor Red}
-Read-Host '按回车关闭'
+    Remove-Item -LiteralPath $targetDir -Recurse -Force
+    Write-Output "UNINSTALL_OK path=$targetDir"
+} catch {
+    Write-Error $_.Exception.Message
+    exit 1
+}

@@ -30,9 +30,11 @@ Windows 版 Codex 的会话工具。右侧历史卡片可以跳回原提问，�
 
 1. 安装 Windows 版 Codex 桌面应用，以及支持内置 `node:sqlite` 的 Node.js（如 Node.js 24）。
 2. 完整解压 `Codex-Enhancement-Plugin-Windows.zip`，双击 `安装.cmd`。
-3. 首次使用时完全退出 Codex，再从桌面或开始菜单的 **Codex Enhancement Plugin** 快捷方式启动，打开一段对话即可。
+3. 首次使用时完全退出 Codex，再从开始菜单的 **Codex Enhancement Plugin** 快捷方式启动，打开一段对话即可。
 
-插件安装在 `%LOCALAPPDATA%\CodexEnhancementPlugin`。卸载时先退出 Codex，再运行该目录中的 `卸载.cmd`。插件依赖 Codex 桌面端的内部界面和本地会话格式，客户端更新可能影响兼容性。
+安装文件位于 `安装.cmd` 同级的 `installed` 子目录。运行同级的 `卸载.cmd` 可移除插件目录及其快捷方式，保留源码和安装包。移动安装包后可重新运行安装命令，更新开始菜单的目标路径。插件依赖 Codex 桌面端的内部界面和本地会话格式，客户端更新可能影响兼容性。
+
+从旧版迁移时，可先用原安装目录中的卸载命令清理旧副本，再运行新版安装命令。
 
 ## 源码与构建
 

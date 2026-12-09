@@ -4,6 +4,9 @@ param([switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
 $packageVersion = '0.4.34'
 $bundleDir = $PSScriptRoot
+$installDir = Join-Path $bundleDir 'installed'
+$markerName = '.codex-enhancement-install'
+$markerPath = Join-Path $installDir $markerName
 $required = @(
     'CodexEnhancementPlugin.exe','Launcher.cs','sidebar-toggle.js','inject.cjs','README.md',
     '卸载.ps1','卸载.cmd','dashboard-data.cjs','dashboard-ui.js','dashboard.css','package.json','Install-CodexEnhancementPlugin.ps1','安装.ps1','安装.cmd','verify-live-update.cjs'
@@ -55,10 +58,21 @@ try {
     if (-not $versionMatch.Success) { throw '无法读取侧栏脚本版本，拒绝安装。' }
     $scriptVersion = $versionMatch.Groups[1].Value
 
-    $node = Get-Command node -ErrorAction SilentlyContinue
-    if (-not $node) { throw '需要 Node.js 22 或更新版本。' }
-    $nodeVersion = (& $node.Source --version).Trim()
-    if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 22) { throw "需要 Node.js 22 或更新版本，当前为 $nodeVersion。" }
+    $nodeCandidates = @(
+        (Get-Command node.exe -CommandType Application -All -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+        (Join-Path $env:ProgramFiles 'nodejs\node.exe')
+        (Join-Path $env:USERPROFILE '.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe')
+    )
+    $nodePath = $null
+    foreach ($candidate in ($nodeCandidates | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $nodeVersion = (& $candidate --version)
+        if ($LASTEXITCODE -eq 0 -and $nodeVersion -match '^v(\d+)\.' -and [int]$Matches[1] -ge 22) {
+            $nodePath = $candidate
+            break
+        }
+    }
+    if (-not $nodePath) { throw '未找到 Node.js 22 或更新版本。' }
     $package = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
     if (-not $package) { throw '未找到 Windows 版 Codex。' }
     $manifest = Get-AppxPackageManifest -Package $package
@@ -67,7 +81,16 @@ try {
     $officialExe = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
     if (-not (Test-Path -LiteralPath $officialExe -PathType Leaf)) { throw '未找到 Codex 官方启动文件。' }
 
-    $installDir = Join-Path $env:LOCALAPPDATA 'CodexEnhancementPlugin'
+    if (Test-Path -LiteralPath $installDir) {
+        $destination = Get-Item -LiteralPath $installDir -Force
+        if (-not $destination.PSIsContainer -or ($destination.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "安装目标必须是普通目录：$installDir"
+        }
+        if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf) -and
+            (Get-ChildItem -LiteralPath $installDir -Force | Select-Object -First 1)) {
+            throw "安装目录中已有其他文件：$installDir"
+        }
+    }
     $oldScript = Join-Path $installDir 'sidebar-toggle.js'
     $oldInjector = Join-Path $installDir 'inject.cjs'
     $newScriptHash = Get-Sha256 (Join-Path $bundleDir 'sidebar-toggle.js')
@@ -81,7 +104,7 @@ try {
         }
     }
     if ($CheckOnly) {
-        Write-Output "CHECK_OK package=$packageVersion script=$scriptVersion codex=$($package.Version) node=$nodeVersion"
+        Write-Output "CHECK_OK package=$packageVersion script=$scriptVersion codex=$($package.Version) node=$nodeVersion path=$installDir"
         exit 0
     }
 
@@ -97,7 +120,10 @@ try {
     $hotPorts = @($watchers | ForEach-Object Port | Select-Object -Unique)
 
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-    $deployNames = @('CodexEnhancementPlugin.exe','Launcher.cs','inject.cjs','README.md','卸载.ps1','卸载.cmd','dashboard-data.cjs','dashboard-ui.js','dashboard.css','package.json','Install-CodexEnhancementPlugin.ps1','安装.ps1','安装.cmd','SHA256SUMS.txt','sidebar-toggle.js','verify-live-update.cjs')
+    if (-not (Test-Path -LiteralPath $markerPath)) {
+        [IO.File]::WriteAllText($markerPath, 'CodexEnhancementPlugin')
+    }
+    $deployNames = $required + @('SHA256SUMS.txt')
     $changedNames = @()
     foreach ($name in $deployNames) {
         $source = Join-Path $bundleDir $name
@@ -117,19 +143,20 @@ try {
             Set-AtomicFile $source $destination
         }
     }
-    [IO.File]::WriteAllLines((Join-Path $installDir 'launcher.config'), @($officialExe,$node.Source), [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllLines((Join-Path $installDir 'launcher.config'), @($officialExe,$nodePath), [Text.UTF8Encoding]::new($false))
 
     $shell = New-Object -ComObject WScript.Shell
     foreach ($entry in @(
-        @{ Path = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Codex Enhancement Plugin.lnk'); Backup = 'desktop-original.lnk' },
         @{ Path = (Join-Path ([Environment]::GetFolderPath('Programs')) 'Codex Enhancement Plugin.lnk'); Backup = 'start-original.lnk' }
     )) {
         if (Test-Path -LiteralPath $entry.Path) {
             $existing = $shell.CreateShortcut($entry.Path)
             $existingTarget = if ($existing.TargetPath) { [IO.Path]::GetFullPath($existing.TargetPath) } else { '' }
-            $insideEnhancement = $existingTarget.StartsWith([IO.Path]::GetFullPath($installDir), [StringComparison]::OrdinalIgnoreCase)
             $shortcutBackup = Join-Path $installDir $entry.Backup
-            if (-not $insideEnhancement -and -not (Test-Path -LiteralPath $shortcutBackup)) { Copy-Item -LiteralPath $entry.Path -Destination $shortcutBackup -Force }
+            if ([IO.Path]::GetFileName($existingTarget) -ne 'CodexEnhancementPlugin.exe' -and
+                -not (Test-Path -LiteralPath $shortcutBackup)) {
+                Copy-Item -LiteralPath $entry.Path -Destination $shortcutBackup
+            }
         }
         $shortcut = $shell.CreateShortcut($entry.Path)
         $shortcut.TargetPath = Join-Path $installDir 'CodexEnhancementPlugin.exe'
@@ -147,14 +174,14 @@ try {
             Start-Sleep -Milliseconds 500
             foreach ($port in $hotPorts) {
                 $arguments = '"' + $injectPath + '" ' + $port
-                Start-Process -FilePath $node.Source -ArgumentList $arguments -WorkingDirectory $installDir -WindowStyle Hidden
+                Start-Process -FilePath $nodePath -ArgumentList $arguments -WorkingDirectory $installDir -WindowStyle Hidden
             }
         } else {
             $watchedPorts = @($watchers | ForEach-Object Port)
             foreach ($port in $hotPorts) {
                 if ($watchedPorts -notcontains $port) {
                     $arguments = '"' + $injectPath + '" ' + $port
-                    Start-Process -FilePath $node.Source -ArgumentList $arguments -WorkingDirectory $installDir -WindowStyle Hidden
+                    Start-Process -FilePath $nodePath -ArgumentList $arguments -WorkingDirectory $installDir -WindowStyle Hidden
                 }
             }
         }
@@ -163,7 +190,7 @@ try {
         $liveDeadline = (Get-Date).AddSeconds(45)
         while (-not $live -and (Get-Date) -lt $liveDeadline) {
             foreach ($port in $hotPorts) {
-                $probeOutput = & $node.Source (Join-Path $bundleDir 'verify-live-update.cjs') $port $scriptVersion
+                $probeOutput = & $nodePath (Join-Path $bundleDir 'verify-live-update.cjs') $port $scriptVersion
                 if ($LASTEXITCODE -eq 0 -and ($probeOutput -join '') -match 'LIVE_OK') { $live = $true; break }
             }
             if (-not $live) { Start-Sleep -Milliseconds 500 }
