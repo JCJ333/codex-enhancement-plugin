@@ -9,10 +9,44 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+
 class Launcher {
  sealed class PackageInfo {
   public string Executable;
   public string Aumid;
+ }
+ const int SW_MAXIMIZE = 3;
+ [DllImport("user32.dll")]
+ static extern bool ShowWindowAsync(IntPtr window, int command);
+ [DllImport("user32.dll")]
+ static extern bool IsZoomed(IntPtr window);
+ [DllImport("user32.dll")]
+ static extern bool IsIconic(IntPtr window);
+
+ static void MaximizeOnLaunch(uint processId) {
+  // Packaged activation returns before Electron creates the main window.
+  try {
+   using (var client = Process.GetProcessById((int)processId)) {
+    var wait = Stopwatch.StartNew();
+    while (wait.ElapsedMilliseconds < 12000 && !client.HasExited) {
+     client.Refresh();
+     IntPtr window = client.MainWindowHandle;
+     if (window != IntPtr.Zero) {
+      if (!IsZoomed(window) && !IsIconic(window)) ShowWindowAsync(window, SW_MAXIMIZE);
+      return;
+     }
+     System.Threading.Thread.Sleep(80);
+    }
+   }
+  } catch (ArgumentException) {
+   // The activated process exited before we could attach.
+  } catch (InvalidOperationException) {
+   // The user closed Codex during startup.
+  } catch (System.ComponentModel.Win32Exception ex) {
+   Trace.WriteLine(ex.Message);
+  }
  }
  enum ActivateOptions { None = 0, DesignMode = 1, NoErrorUI = 2, NoSplashScreen = 4 }
  [ComImport, Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C"), ClassInterface(ClassInterfaceType.None)]
@@ -30,7 +64,26 @@ class Launcher {
  [STAThread] static void Main(string[] args) {
   string root=AppDomain.CurrentDomain.BaseDirectory;
   bool check=args.Length>0 && args[0]=="--check";
+  Opening opening = null;
   try {
+   if (args.Length == 1 && args[0] == "--preview") {
+    new Opening().Show(true);
+    return;
+   }
+   if (!check) {
+    bool cold = true;
+    foreach (Process process in Process.GetProcessesByName("ChatGPT")) {
+     using (process) {
+      cold = false;
+      if (process.MainWindowHandle != IntPtr.Zero) {
+       MessageBox.Show(T("Codex 当前正在运行。请自行从客户端菜单完全退出，再使用此快捷方式启动增强。当前窗口不会被关闭。","Codex is already running. Quit it from the app menu, then use this shortcut to launch the enhancement. This window will not be closed."),ProductTitle,MessageBoxButtons.OK,MessageBoxIcon.Information);
+       return;
+      }
+     }
+    }
+    opening = new Opening();
+    opening.Start(cold);
+   }
    PackageInfo package=DiscoverApp();
    string app=package.Executable;
    string configPath=Path.Combine(root,"launcher.config");
@@ -43,14 +96,17 @@ class Launcher {
    if(!File.Exists(Path.Combine(root,"inject.cjs")) || !File.Exists(Path.Combine(root,"sidebar-toggle.js")))throw new Exception(T("增强脚本缺失，请重新安装插件。","Enhancement files are missing. Reinstall the package."));
    File.WriteAllLines(configPath,new string[]{app,node},new UTF8Encoding(false));
    if(check){File.WriteAllText(Path.Combine(root,"launcher-check.log"),"CHECK_OK\r\napp="+app+"\r\naumid="+package.Aumid+"\r\nnode="+node+"\r\nversion="+version+"\r\nNo app launched or stopped.\r\n");return;}
-   foreach(Process process in Process.GetProcessesByName("ChatGPT")) {
-    using(process){if(process.MainWindowHandle!=IntPtr.Zero){MessageBox.Show(T("Codex 当前正在运行。请自行从客户端菜单完全退出，再使用此快捷方式启动增强。当前窗口不会被关闭。","Codex is already running. Quit it from the app menu, then use this shortcut to launch the enhancement. This window will not be closed."),ProductTitle,MessageBoxButtons.OK,MessageBoxIcon.Information);return;}}
-   }
    var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((IPEndPoint)listener.LocalEndpoint).Port;listener.Stop();
    uint processId=StartPackaged(package.Aumid,"--remote-debugging-port="+port+" --remote-debugging-address=127.0.0.1");
-   Start(node,"\""+Path.Combine(root,"inject.cjs")+"\" "+port,root);
-   File.AppendAllText(Path.Combine(root,"launcher.log"),DateTime.Now.ToString("s")+" launcher 0.4.34 app="+app+" aumid="+package.Aumid+" pid="+processId+" port="+port+Environment.NewLine);
+   var watcher = new ProcessStartInfo(node, "\"" + Path.Combine(root,"inject.cjs") + "\" " + port) {
+    WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
+   };
+   if (opening.PipeName != null) watcher.EnvironmentVariables["CODEX_PLUGIN_OPENING_PIPE"] = opening.PipeName;
+   using (Process.Start(watcher)) {}
+   File.AppendAllText(Path.Combine(root,"launcher.log"),DateTime.Now.ToString("s")+" launcher 1.0.0 app="+app+" aumid="+package.Aumid+" pid="+processId+" port="+port+Environment.NewLine);
+   MaximizeOnLaunch(processId);
   }catch(Exception e){
+   if (opening != null) opening.Cancel();
    if(check){File.WriteAllText(Path.Combine(root,"launcher-check.log"),"CHECK_FAILED "+e.Message);Environment.ExitCode=1;}
    else MessageBox.Show(e.Message,ProductTitle,MessageBoxButtons.OK,MessageBoxIcon.Information);
   }
@@ -83,5 +139,4 @@ class Launcher {
    return output.Result;
   }
  }
- static void Start(string file,string args,string root){var info=new ProcessStartInfo(file,args);info.WorkingDirectory=root;info.UseShellExecute=false;info.CreateNoWindow=true;info.WindowStyle=ProcessWindowStyle.Hidden;Process.Start(info);}
 }

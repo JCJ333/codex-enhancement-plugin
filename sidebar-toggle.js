@@ -1,7 +1,14 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='0.4.34.2-local.20', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='1.0.0', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const metricsPositionKey = 'diy-thread-metrics-position';
+  const metricsPositions = [['right','右上角'], ['left','左上角'], ['hidden','隐藏']];
+  let metricsPosition = 'right';
+  try {
+    const saved = localStorage.getItem(metricsPositionKey);
+    if (metricsPositions.some(([value]) => value === saved)) metricsPosition = saved;
+  } catch {}
   if(window[KEY]?.version===VERSION)return;
   const previousEnabled=window[KEY]?.enabled;
   const previousActiveId=window[KEY]?.getActiveThreadId?.()||null;
@@ -15,6 +22,14 @@
   function detectUiLanguage(){if(uiLanguagePreference==='zh'||uiLanguagePreference==='en')return uiLanguagePreference;const nativeLabels=[...document.querySelectorAll('#app-shell-sidebar [data-app-action-sidebar-section-toggle]')].map(el=>(el.textContent||'').trim());if(nativeLabels.some(label=>label==='置顶'))return'zh';if(nativeLabels.some(label=>/^Pinned$/i.test(label)))return'en';const locale=(document.documentElement.lang||navigator.language||navigator.userLanguage||'zh-CN').toLowerCase();return locale.startsWith('zh')?'zh':'en';}
   let uiLanguage=detectUiLanguage(),settingsFormRefresh=null;
   const englishText={
+    '开屏动画设置':'Startup animation settings','启动动画':'Enable animation',
+    '选择视频':'Select video','播放策略':'Playback','加载完成后淡出':'Fade when ready','播放完毕后淡出':'Fade at end',
+    '安装目录':'Install folder',
+    '视频文件夹为空':'No videos available',
+    '仅冷启动播放':'Cold starts only','允许点击跳过':'Click to skip',
+    '动画音量':'Volume','预览动画':'Preview','恢复默认':'Restore defaults','未选择视频':'No video selected',
+    '正在应用…':'Applying…','设置或播放失败':'Unable to save or play',
+    '统计栏位置':'Stats bar position','右上角':'Top right','左上角':'Top left','隐藏':'Hidden',
     '已开启':'Enabled','个项目':'projects','最近活动排序':'sorted by recent activity','设置':'Settings','侧栏增强设置':'Sidebar Enhancement Settings','项目排序 ':'Project sorting ','快捷栏 ':'Quick bar ','右侧栏 ':'History panel ','容量自动继续 ':'Auto-retry capacity errors ','开':'On','关':'Off',
     '项目按最近主动使用排序':'Sort projects by recent conversation activity','输入框下方快捷会话栏':'Session quick bar below the composer','右侧当前会话历史提问':'Current conversation history panel','移除的会话再次活动后回到快捷栏':'Restore removed sessions when they become active again','失败会话每 10 秒自动重试':'Retry failed sessions every 10 seconds','界面语言':'Interface language','跟随 Codex':'Follow Codex','简体中文':'Chinese (Simplified)',
     '恢复已移除会话':'Restore removed sessions','关闭':'Close','已恢复全部手动移除的会话。':'All manually removed sessions have been restored.',
@@ -198,10 +213,127 @@
   compactCSS.textContent+='.diy-settings-checkbox{-webkit-appearance:none;appearance:none;box-sizing:border-box;flex:0 0 16px;width:16px;height:16px;margin:0;border:1px solid #7b8491;border-radius:3px;background:transparent;cursor:pointer;}.diy-settings-checkbox:checked{border-color:#3b82f6;background-color:#3b82f6;background-image:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Cpath d=%27M3 8l3 3 7-7%27 fill=%27none%27 stroke=%27%23fff%27 stroke-width=%272%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E");background-position:center;background-repeat:no-repeat;background-size:12px 12px;}.diy-settings-checkbox:focus-visible{outline:2px solid #60a5fa;outline-offset:2px;}.diy-output-panel-right-bridge{overflow-x:visible!important;overflow-y:clip!important;}.diy-output-panel-right-portal{translate:var(--diy-output-panel-shift) 0!important;}';
   function settingRow(label,checked){const row=document.createElement('label');row.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;';const text=document.createElement('span');text.textContent=L(label);text.style.cssText='min-width:0;flex:1 1 auto;overflow-wrap:anywhere;';const input=document.createElement('input');input.type='checkbox';input.className='diy-settings-checkbox';input.checked=checked;row.append(text,input);return {row,input,text};}
   function settingSelectRow(label,value,options){const row=document.createElement('label');row.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:12px;';const text=document.createElement('span');text.textContent=L(label);const select=document.createElement('select');select.style.cssText='max-width:145px;box-sizing:border-box;padding:4px 6px;background:#151515;color:#eee;border:1px solid #555;border-radius:5px;font:inherit;';for(const [optionValue,optionLabel]of options){const option=document.createElement('option');option.value=optionValue;option.dataset.label=optionLabel;option.textContent=L(optionLabel);select.append(option);}select.value=value;row.append(text,select);return {row,text,select};}
+  function openingSettings() {
+    const info = window.__diyOpeningInfo;
+    const section = document.createElement('details');
+    section.id = 'diy-opening-settings';
+    if (!info) return section;
+    const summary = document.createElement('summary');
+    const body = document.createElement('div');
+    section.append(summary, body);
+    const inputs = {};
+    const translate = [];
+    function row(key, label, choices) {
+      const control = choices ? settingSelectRow(label, info.settings[key], choices) : settingRow(label, info.settings[key]);
+      const input = control.input || control.select;
+      input.name = key;
+      inputs[key] = input;
+      input.onchange = () => submit('save');
+      translate.push(() => {
+        control.text.textContent = L(label);
+        if (choices?.length) for (const option of input.options) option.textContent = L(option.dataset.label);
+      });
+      body.append(control.row);
+      return control.row;
+    }
+    function button(label, action) {
+      const element = document.createElement('button');
+      element.type = 'button';
+      element.className = 'diy-action';
+      element.dataset.action = action;
+      element.onclick = () => submit(action);
+      translate.push(() => element.textContent = L(label));
+      return element;
+    }
+    row('enabled','启动动画');
+    row('video','选择视频',[]);
+    const video = inputs.video;
+    const folderHint = document.createElement('span');
+    folderHint.id = 'diy-video-folder-hint';
+    folderHint.style.cssText = 'color:var(--diy-muted);margin-top:-5px;overflow-wrap:anywhere;user-select:text;';
+    video.setAttribute('aria-describedby', folderHint.id);
+    body.append(folderHint);
+    let listKey = '';
+    row('policy','播放策略',[['ready','加载完成后淡出'],['finish','播放完毕后淡出']]);
+    const volumeRow = document.createElement('label');
+    const volumeLabel = document.createElement('span');
+    const volume = document.createElement('input');
+    const level = document.createElement('output');
+    volume.type = 'range';
+    volume.min = 0;
+    volume.max = 100;
+    volume.oninput = () => level.textContent = volume.value + '%';
+    volume.onchange = () => submit('save');
+    volumeRow.append(volumeLabel,volume,level);
+    body.append(volumeRow);
+    row('coldOnly','仅冷启动播放');
+    row('clickSkip','允许点击跳过');
+    const status = document.createElement('span');
+    status.setAttribute('role','status');
+    const actions = document.createElement('div');
+    const preview = button('预览动画','preview');
+    const reset = button('恢复默认','reset');
+    actions.append(preview,reset);
+    body.append(status,actions);
+    function submit(action) {
+      const settings = {volume:Number(volume.value)};
+      for (const [key,input] of Object.entries(inputs)) {
+        settings[key] = input.type === 'checkbox' ? input.checked : input.value;
+      }
+      window.__diyOpeningRequest = {action, settings};
+      refresh();
+    }
+    function refresh() {
+      if (!section.isConnected) return;
+      const {files,settings,defaults,status:result} = window.__diyOpeningInfo;
+      const request = window.__diyOpeningRequest;
+      const state = request?.action === 'reset' ? defaults : request?.settings || settings;
+      const key = JSON.stringify([uiLanguage,files]);
+      if (key !== listKey) {
+        listKey = key;
+        video.replaceChildren();
+        for (const name of files) {
+          const option = new Option(name, name);
+          option.title = name;
+          video.add(option);
+        }
+        if (!files.length) video.add(new Option(L('视频文件夹为空'), ''));
+        video.disabled = !files.length;
+      }
+      for (const [key,input] of Object.entries(inputs)) {
+        if (input.type === 'checkbox') input.checked = state[key];
+        else if (input.value !== state[key]) input.value = state[key];
+      }
+      if (!volume.matches(':active')) volume.value = state.volume;
+      volume.oninput();
+      video.title = video.value;
+      const busy = result === 'playing' || request?.action === 'preview';
+      preview.disabled = busy || !video.value;
+      reset.disabled = busy;
+      status.textContent = request ? L('正在应用…') : result === 'error' ? L('设置或播放失败') : '';
+      status.hidden = !status.textContent;
+    }
+    section.refreshLabels = () => {
+      summary.textContent = L('开屏动画设置');
+      volumeLabel.textContent = L('动画音量');
+      folderHint.textContent = L('安装目录') + '\\videos  ·  MP4 / WMV';
+      translate.forEach(update => update());
+      refresh();
+    };
+    window.__diyRefreshOpening = refresh;
+    return section;
+  }
   settingsButton.onclick=()=>{
     const existing=document.getElementById('diy-enhancement-settings');if(existing){existing.remove();settingsFormRefresh=null;return;}
     const form=document.createElement('section');form.setAttribute('role','dialog');form.id='diy-enhancement-settings';form.style.cssText='position:fixed;right:8px;bottom:42px;z-index:2147483647;width:310px;padding:12px;display:flex;flex-direction:column;gap:9px;background:var(--diy-surface,Canvas);color:var(--diy-ink,CanvasText);border:1px solid var(--diy-rule);border-radius:8px;box-shadow:0 8px 30px #0008;font:12px system-ui;';
     const title=document.createElement('strong');
+    const position = settingSelectRow('统计栏位置', metricsPosition, metricsPositions);
+    position.select.id = 'diy-metrics-position';
+    position.select.addEventListener('change', () => {
+      metricsPosition = position.select.value;
+      try { localStorage.setItem(metricsPositionKey, metricsPosition); } catch {}
+      mountMetricsHeader();
+    });
     const projectSort=settingRow('项目按最近主动使用排序',enabled),quick=settingRow('输入框下方快捷会话栏',quickBarEnabled),right=settingRow('右侧当前会话历史提问',rightPanelEnabled),allowReturn=settingRow('移除的会话再次活动后回到快捷栏',allowDismissedReturn),capacityRetry=settingRow('失败会话每 10 秒自动重试',capacityRetryEnabled),language=settingSelectRow('界面语言',uiLanguagePreference,[['auto','跟随 Codex'],['zh','简体中文'],['en','English']]);
     const separator=document.createElement('div');separator.style.cssText='height:1px;background:var(--diy-rule);margin:2px 0;';
     let messageKey='';const message=document.createElement('div');message.setAttribute('role','status');message.hidden=true;
@@ -216,7 +348,17 @@
     allowReturn.input.addEventListener('change',()=>setAllowDismissedReturn(allowReturn.input.checked));
     capacityRetry.input.addEventListener('change',()=>setCapacityRetryEnabled(capacityRetry.input.checked));
     language.select.addEventListener('change',()=>setUiLanguagePreference(language.select.value));
-    actions.append(restoreDismissed,close);form.append(title,language.row,projectSort.row,quick.row,right.row,allowReturn.row,capacityRetry.row,separator,message,actions);document.body.append(form);settingsFormRefresh=refreshLabels;refreshLabels();
+    actions.append(restoreDismissed,close);
+    const opening = openingSettings();
+    form.append(title,language.row,position.row,projectSort.row,quick.row,right.row,allowReturn.row,capacityRetry.row,opening,separator,message,actions);
+    document.body.append(form);
+    settingsFormRefresh = () => {
+      refreshLabels();
+      opening.refreshLabels?.();
+      position.text.textContent = L('统计栏位置');
+      for (const option of position.select.options) option.textContent = L(option.dataset.label);
+    };
+    settingsFormRefresh();
   };
   updateSettingsButton();
   function setUiLanguagePreference(value){if(!['auto','zh','en'].includes(value))return;uiLanguagePreference=value;try{localStorage.setItem(UI_LANGUAGE_KEY,value);}catch{}const previous=uiLanguage;uiLanguage=detectUiLanguage();if(previous===uiLanguage){settingsFormRefresh?.();return;}settingsButton.textContent=L('设置');updateSettingsButton();status.textContent=`${L('已开启')} · ${stats.projects} ${L('个项目')} · ${L('最近活动排序')}`;recentBar.setAttribute('aria-label',L('快捷会话'));recentProjectsSection.setAttribute('aria-label',L('最近项目'));recentProjectsTitle.textContent=L('最近项目');historyPanel.setAttribute('aria-label',L('当前会话历史提问'));historyContainer.setAttribute('aria-label',L('当前会话历史提问'));historyResizeHandle.setAttribute('aria-label',L('拖拽调整右侧会话栏宽度'));historyExpandButton.textContent=L('历史');historyExpandButton.title=L('展开右侧历史提问');historyExpandButton.setAttribute('aria-label',L('展开右侧历史提问'));historyCollapseButton.title=L(historyCollapsed?'展开历史提问栏':'收起历史提问栏');historyCollapseButton.setAttribute('aria-label',historyCollapseButton.title);recentSignature='';projectSignature='';historySignature='';closeRecentMenu();mountPanel();renderThreadMetrics();settingsFormRefresh?.();}
@@ -335,18 +477,30 @@
     jump:item=>focusHistoryTurn(item,document.createElement('div'))});
   compactCSS.textContent += `/* dashboard styles */`;
   function mountMetricsHeader(){
-    const toolbar=[...document.querySelectorAll('[data-app-shell-header-toolbar]')].find(el=>liveContentElement(el)&&el.querySelector('[data-thread-summary-panel-toggle],.conversation-header-control'));
-    const control=toolbar?.querySelector('[data-thread-summary-panel-toggle],.conversation-header-control');
-    const group=control?.closest('[data-control-group]')||control?.parentElement;
-    if(!group||!currentHistoryThreadId()){metricsButton.remove();if(metricsDetails.matches(':popover-open'))metricsDetails.hidePopover();return;}
-    if(metricsButton.nextElementSibling!==group||metricsButton.parentElement!==group.parentElement)group.before(metricsButton);
+    const threadId = currentHistoryThreadId();
+    const toolbar = threadId && [...document.querySelectorAll('[data-app-shell-header-toolbar]')]
+      .find(el => liveContentElement(el) && el.querySelector('[data-thread-summary-panel-toggle],.conversation-header-control'));
+    if (toolbar) dashboardView?.syncFooters(mainContentSurface(), threadId);
+    if (!toolbar || metricsPosition === 'hidden') {
+      if (metricsDetails.matches(':popover-open')) metricsDetails.hidePopover();
+      metricsButton.remove();
+      return;
+    }
+    // The generic header control also matches the title on recent Codex builds.
+    const first = toolbar.querySelector(':scope > :not(#diy-thread-metrics)');
+    const actions = toolbar.querySelector(':scope > :is([data-thread-summary-panel-toggle], :has([data-thread-summary-panel-toggle]))');
+    const rightAnchor = actions === first ? null : actions;
+    const anchor = metricsPosition === 'left' ? first : rightAnchor;
+    if (metricsButton.parentElement !== toolbar || metricsButton.nextElementSibling !== anchor) {
+      toolbar.insertBefore(metricsButton, anchor);
+    }
     renderThreadMetrics();
-    dashboardView?.syncFooters(mainContentSurface(),currentHistoryThreadId());
+    positionOpenMetrics();
   }
   function positionMetrics(box) {
     const anchor = metricsButton.getBoundingClientRect();
     const width = box.getBoundingClientRect().width;
-    const preferred=Math.max(6,anchor.right-width);
+    const preferred = metricsPosition === 'left' ? anchor.left : anchor.right - width;
     box.style.left='clamp(6px,'+preferred+'px,calc(100vw - min(570px, 100vw - 16px) - 6px))';
     box.style.top = Math.max(4,anchor.bottom+6)+'px';
     box.style.bottom='auto';

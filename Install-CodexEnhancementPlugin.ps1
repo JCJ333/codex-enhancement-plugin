@@ -2,7 +2,7 @@
 param([switch]$CheckOnly)
 
 $ErrorActionPreference = 'Stop'
-$packageVersion = '0.4.34'
+$packageVersion = '1.0.0'
 $bundleDir = $PSScriptRoot
 $installDir = Join-Path $bundleDir 'installed'
 $markerName = '.codex-enhancement-install'
@@ -124,6 +124,18 @@ try {
         [IO.File]::WriteAllText($markerPath, 'CodexEnhancementPlugin')
     }
     $deployNames = $required + @('SHA256SUMS.txt')
+    $videos = Join-Path $installDir 'videos'
+    if (Test-Path -LiteralPath $videos) {
+        $videoFolder = Get-Item -LiteralPath $videos -Force
+        if (-not $videoFolder.PSIsContainer -or ($videoFolder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "视频目录无效：$videos"
+        }
+    } else {
+        New-Item -ItemType Directory -Path $videos | Out-Null
+    }
+    foreach ($clip in 'videos/baili-awake.mp4','videos/baili.mp4') {
+        if ($manifestNames -contains $clip) { $deployNames += $clip }
+    }
     $changedNames = @()
     foreach ($name in $deployNames) {
         $source = Join-Path $bundleDir $name
@@ -134,7 +146,10 @@ try {
         $backupDir = Join-Path (Join-Path $installDir 'backups') ('package-update-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
         $hasOldFiles = $false
         foreach ($name in $changedNames) { if (Test-Path -LiteralPath (Join-Path $installDir $name)) { $hasOldFiles = $true } }
-        if ($hasOldFiles) { New-Item -ItemType Directory -Path $backupDir -Force | Out-Null }
+        if ($hasOldFiles) {
+            New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+            if ($changedNames -like 'videos/*') { New-Item -ItemType Directory -Path (Join-Path $backupDir 'videos') -Force | Out-Null }
+        }
         foreach ($name in $deployNames) {
             if ($changedNames -notcontains $name) { continue }
             $source = Join-Path $bundleDir $name
@@ -142,6 +157,12 @@ try {
             if (Test-Path -LiteralPath $destination) { Copy-Item -LiteralPath $destination -Destination (Join-Path $backupDir $name) -Force }
             Set-AtomicFile $source $destination
         }
+    }
+    $legacyVideo = Join-Path $installDir 'baili.mp4'
+    $currentVideo = Join-Path $videos 'baili.mp4'
+    if ((Test-Path -LiteralPath $legacyVideo -PathType Leaf) -and (Test-Path -LiteralPath $currentVideo -PathType Leaf) -and
+        (Get-Sha256 $legacyVideo) -eq (Get-Sha256 $currentVideo)) {
+        Remove-Item -LiteralPath $legacyVideo
     }
     [IO.File]::WriteAllLines((Join-Path $installDir 'launcher.config'), @($officialExe,$nodePath), [Text.UTF8Encoding]::new($false))
 

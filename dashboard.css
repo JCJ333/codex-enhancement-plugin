@@ -64,6 +64,16 @@ button.board-row:hover {background:var(--diy-soft);}
 #diy-enhancement-settings {width:min(320px,calc(100vw - 16px))!important;box-sizing:border-box;max-height:calc(100vh - 54px);overflow:auto;border-radius:13px!important;padding:14px!important;}
 #diy-enhancement-settings select,#diy-enhancement-settings .diy-action,#diy-sidebar-toggle-probe>button{background:var(--diy-soft)!important;color:var(--diy-ink)!important;border-color:var(--diy-rule)!important;border-radius:7px!important;}
 #diy-enhancement-settings select option{background:var(--diy-surface);color:var(--diy-ink);}
+#diy-opening-settings {border-top:1px solid var(--diy-rule);padding-top:8px;}
+#diy-opening-settings summary {cursor:pointer;font-weight:600;padding-block:3px;}
+#diy-opening-settings > div {display:grid;gap:10px;margin-top:10px;}
+#diy-opening-settings [hidden] {display:none!important;}
+#diy-opening-settings > div > :is(div,label) {display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;}
+#diy-opening-settings > div > div > span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;}
+#diy-opening-settings button {flex-shrink:0;}
+#diy-opening-settings input[type=range] {flex:1;min-width:0;}
+#diy-opening-settings output {width:38px;text-align:right;font-variant-numeric:tabular-nums;}
+#diy-opening-settings [role=status] {color:var(--diy-muted);}
 #diy-enhancement-settings input{accent-color:var(--diy-accent);}
 #diy-enhancement-settings .diy-settings-checkbox:checked{background-color:var(--diy-accent);border-color:var(--diy-accent);}
 #diy-enhancement-settings .diy-settings-checkbox:focus-visible{outline-color:var(--diy-accent);}

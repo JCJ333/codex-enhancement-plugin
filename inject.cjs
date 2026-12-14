@@ -7,6 +7,82 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Inv
 const { DatabaseSync } = require('node:sqlite');
 const os = require('node:os');
 const dashboard = require(path.join(__dirname,'dashboard-data.cjs'));
+const {execFile} = require('node:child_process');
+const openingPath = path.join(__dirname, 'opening.json');
+const videoDir = path.join(__dirname, 'videos');
+const launcher = path.join(__dirname, 'CodexEnhancementPlugin.exe');
+const openingDefaults = {
+  enabled:true, video:'baili-awake.mp4', policy:'ready', volume:0, coldOnly:true, clickSkip:true
+};
+function normalizeOpening(input) {
+  const result = {...openingDefaults};
+  for (const key of ['enabled','coldOnly','clickSkip']) {
+    if (typeof input?.[key] === 'boolean') result[key] = input[key];
+  }
+  if (typeof input?.video === 'string' && path.basename(input.video) === input.video) result.video = input.video;
+  if (input?.policy === 'finish') result.policy = 'finish';
+  if (Number.isFinite(input?.volume)) result.volume = Math.min(100, Math.max(0,Math.round(input.volume)));
+  return result;
+}
+function listVideos() {
+  try {
+    return fs.readdirSync(videoDir, {withFileTypes:true})
+      .filter(entry => entry.isFile() && /\.(mp4|wmv)$/i.test(entry.name))
+      .map(entry => entry.name).sort((a,b) => a.toUpperCase() < b.toUpperCase() ? -1 : 1);
+  } catch { return []; }
+}
+let openingStatus = '';
+let playerBusy = false;
+let opening = {...openingDefaults};
+try {
+  const stored = JSON.parse(fs.readFileSync(openingPath,'utf8'));
+  opening = normalizeOpening(stored);
+  if (!stored.video || Object.hasOwn(stored,'greeting')) saveOpening(opening);
+} catch {}
+function openingInfo() {
+  const files = listVideos();
+  const fallback = files.includes(openingDefaults.video) ? openingDefaults.video : files[0] || '';
+  const selected = files.includes(opening.video) ? opening.video : fallback;
+  return {settings:{...opening,video:selected}, defaults:{...openingDefaults,video:fallback}, files, status:openingStatus};
+}
+function saveOpening(next) {
+  const temp = openingPath + '.' + process.pid + '.tmp';
+  try {
+    fs.writeFileSync(temp,JSON.stringify(next),'utf8');
+    fs.renameSync(temp,openingPath);
+    opening = next;
+    openingStatus = '';
+    return true;
+  } catch {
+    openingStatus = 'error';
+    return false;
+  } finally {
+    try { fs.unlinkSync(temp); } catch {}
+  }
+}
+function handleOpening(request) {
+  if (!request || !['save','preview','reset'].includes(request.action)) return;
+  const next = request.action === 'reset' ? openingDefaults : normalizeOpening(request.settings);
+  if (!saveOpening(next) || playerBusy || request.action !== 'preview') return;
+  playerBusy = true;
+  openingStatus = 'playing';
+  execFile(launcher, ['--preview'], {cwd:__dirname, windowsHide:false}, err => {
+    playerBusy = false;
+    openingStatus = err ? 'error' : '';
+  });
+}
+
+let openingPipe = process.env.CODEX_PLUGIN_OPENING_PIPE;
+delete process.env.CODEX_PLUGIN_OPENING_PIPE;
+function notifyReady() {
+  if (!/^CodexOpening-[a-f0-9]{32}$/.test(openingPipe)) return;
+  const pipe = openingPipe;
+  openingPipe = null;
+  const socket = require('node:net').connect('\\\\.\\pipe\\' + pipe);
+  socket.on('error', () => {});
+  socket.once('connect', () => socket.end());
+  socket.setTimeout(1000, () => socket.destroy());
+}
 
 const activeHistoryByTarget=new Map();
 const conversationHistoryCache=new Map();
@@ -47,14 +123,70 @@ function messageText(entry,role){
   if(role==='user'&&/^(<environment_context>|<external_codex_apps_open_page>|<permissions instructions>|<collaboration_mode>|<apps_instructions>|<plugins_instructions>|<skills_instructions>|<app-context>|# AGENTS\.md instructions|Another language model started)/i.test(text))return '';
   return text;
 }
-function readConversationHistory(file,task){
+// A paginated fork stores only its own events. Replay the frozen prefix of
+// each parent once, before processing this file's first session_meta.
+function* inheritedHistory(db, base, seen, end = Infinity) {
+  if (!db || !base?.thread_id || seen.has(base.thread_id)) return;
+  const limit = Math.min(end, base.end_ordinal_exclusive);
+  if (!Number.isSafeInteger(limit) || limit <= 0) return;
+  seen.add(base.thread_id);
+  let fd;
+  try {
+    const row = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(base.thread_id);
+    if (!row?.rollout_path) return;
+    fd = fs.openSync(row.rollout_path, 'r');
+    const size = fs.fstatSync(fd).size;
+    const offset = base.end_byte_offset;
+    const stop = Number.isSafeInteger(offset) && offset > 0 ? Math.min(offset, size) : size;
+    const buffer = Buffer.alloc(Math.min(stop, 256 * 1024));
+    const decoder = new (require('node:string_decoder').StringDecoder)('utf8');
+    let position = 0, remainder = '', first = true;
+    while (position < stop) {
+      const bytes = fs.readSync(fd, buffer, 0, Math.min(buffer.length, stop - position), position);
+      if (!bytes) break;
+      position += bytes;
+      const lines = (remainder + decoder.write(buffer.subarray(0, bytes))).split('\n');
+      remainder = lines.pop();
+      for (const line of lines) {
+        let entry;
+        try { entry = JSON.parse(line); } catch { continue; }
+        if (first) {
+          first = false;
+          if (entry.type !== 'session_meta' || entry.payload?.id !== base.thread_id) return;
+          yield* inheritedHistory(db, entry.payload.history_base, seen, limit);
+        }
+        if (!Number.isSafeInteger(entry.ordinal) || entry.ordinal >= limit) return;
+        yield entry;
+      }
+    }
+  } catch {
+    // An unavailable ancestor must not hide the child's own messages.
+    return;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+function* historyEntries(lines, db, cached) {
+  for (const line of lines) {
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!cached.started) {
+      cached.started = true;
+      if (entry.type === 'session_meta' && entry.payload?.history_base) {
+        yield* inheritedHistory(db, entry.payload.history_base, new Set([entry.payload.id]));
+      }
+    }
+    yield entry;
+  }
+}
+function readConversationHistory(file,task,db){
   let stat;try{stat=fs.statSync(file);}catch{return [];}
   let cached=conversationHistoryCache.get(file),start;
   if(!cached||stat.size<cached.size){start=0;cached={size:start,remainder:'',items:[],metrics:{},active:null,count:0,lastUsed:Date.now()};}
   else start=cached.size;
   if(stat.size>start){
     let fd;try{fd=fs.openSync(file,'r');const length=stat.size-start,buffer=Buffer.alloc(length);fs.readSync(fd,buffer,0,length,start);let chunk=buffer.toString('utf8');const lines=(cached.remainder+chunk).split('\n');cached.remainder=lines.pop()||'';
-      for(const line of lines){let entry;try{entry=JSON.parse(line);}catch{continue;}
+      for (const entry of historyEntries(lines, db, cached)) {
         collectThreadMetrics(cached.metrics,entry);
         cached.dashboard ||= dashboard.createSession();
         dashboard.collect(cached.dashboard,entry,cached.active?.sequence ?? null);
@@ -99,7 +231,7 @@ function inputHistorySnapshot(db,threadId,resolveProject,projectless){
   if(!threadId)return {};
   const active=db.prepare(`SELECT id,cwd,project_id FROM threads WHERE id = ? AND archived = 0 AND ${USER_THREAD_FILTER} LIMIT 1`).get(threadId);if(!active)return {};
   const activeProject=resolveProject(active),row=db.prepare(`SELECT id,name,title,cwd,project_id,rollout_path,COALESCE(updated_at_ms,updated_at * 1000) AS time FROM threads WHERE id = ? AND archived = 0 AND ${USER_THREAD_FILTER} AND rollout_path IS NOT NULL LIMIT 1`).get(threadId);if(!row?.rollout_path)return {};
-  const turns=readConversationHistory(row.rollout_path,row.name||row.title||'未命名会话').filter(turn=>turn&&typeof turn.user==='string'&&turn.user.trim());
+  const turns=readConversationHistory(row.rollout_path,row.name||row.title||'未命名会话',db).filter(turn=>turn&&typeof turn.user==='string'&&turn.user.trim());
   const items=turns.map((turn,index)=>({id:threadId+':turn:'+index,title:'第 '+(index+1)+' 条提问',project:activeProject?.name||'未分类',
     nativeMessageId:turn.nativeMessageId,nativeTurnId:turn.nativeTurnId,
     current:false,time:turn.time,user:turn.user||'',assistant:turn.assistant||'',text:'你：\n'+(turn.user||'')+(turn.assistant?'\n\nCodex：\n'+turn.assistant:'')}));
@@ -160,13 +292,19 @@ async function evaluate(url,targetId) {
     const ws = new WebSocket(url);
     const timer = setTimeout(() => { ws.close(); reject(new Error('CDP timeout')); }, 5000);
     const done = (error, value) => { clearTimeout(timer); ws.close(); error ? reject(error) : resolve(value); };
-    ws.addEventListener('open', () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: `(() => { if (!document.body || !window.electronBridge) return 'not-ready'; window.__diyThreadMetrics=${JSON.stringify(snapshot.metrics || null)};window.__diySidebarSnapshotReady=${JSON.stringify(snapshot.ready)};window.__diySidebarProjects=${JSON.stringify(snapshot.projects)}; if(window.__diySidebarRecentRevision!==${JSON.stringify(recentRevision)}){window.__diySidebarTimes=${times};window.__diySidebarRecent=${recent};window.__diySidebarRecentRevision=${JSON.stringify(recentRevision)};} window.__diySidebarRecentProjects=${recentProjects}; window.__diyInputHistoryThreadId=${JSON.stringify(historyThreadId)}; window.__diyInputHistory=${inputHistory}; ${source}\n window.__sidebarToggleProbe?.refreshUI?.(); window.__sidebarToggleProbe?.apply?.(); const activeThreadId=window.__sidebarToggleProbe?.getActiveThreadId?.()||document.querySelector('[data-app-action-sidebar-thread-active="true"]')?.getAttribute('data-app-action-sidebar-thread-id')?.replace(/^local:/,'')||decodeURIComponent(location.pathname.match(/^\\/local\\/([^/?#]+)/)?.[1]||'');return {activeThreadId,status:window.__sidebarToggleProbe?.disposed ? 'disposed' : 'loaded'}; })()`, returnByValue: true } })));
+    ws.addEventListener('open', () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: `(() => { if (!document.body || !window.electronBridge) return 'not-ready'; window.__diyOpeningInfo=${JSON.stringify(openingInfo())};window.__diyRefreshOpening?.(); window.__diyThreadMetrics=${JSON.stringify(snapshot.metrics || null)};window.__diySidebarSnapshotReady=${JSON.stringify(snapshot.ready)};window.__diySidebarProjects=${JSON.stringify(snapshot.projects)}; if(window.__diySidebarRecentRevision!==${JSON.stringify(recentRevision)}){window.__diySidebarTimes=${times};window.__diySidebarRecent=${recent};window.__diySidebarRecentRevision=${JSON.stringify(recentRevision)};} window.__diySidebarRecentProjects=${recentProjects}; window.__diyInputHistoryThreadId=${JSON.stringify(historyThreadId)}; window.__diyInputHistory=${inputHistory}; ${source}\n window.__sidebarToggleProbe?.refreshUI?.(); window.__sidebarToggleProbe?.apply?.(); const activeThreadId=window.__sidebarToggleProbe?.getActiveThreadId?.()||document.querySelector('[data-app-action-sidebar-thread-active="true"]')?.getAttribute('data-app-action-sidebar-thread-id')?.replace(/^local:/,'')||decodeURIComponent(location.pathname.match(/^\\/local\\/([^/?#]+)/)?.[1]||'');const openingRequest=window.__diyOpeningRequest; window.__diyOpeningRequest=null; const workspaceReady=document.visibilityState==='visible' && !!document.querySelector('main,[data-app-shell-header-toolbar],#app-shell-sidebar') && !!window.__sidebarToggleProbe?.version;return {activeThreadId,workspaceReady,openingRequest,status:window.__sidebarToggleProbe?.disposed ? 'disposed' : 'loaded'}; })()`, returnByValue: true } })));
     ws.addEventListener('error', () => done(new Error('CDP connection failed')));
     ws.addEventListener('message', event => {
       const result = JSON.parse(event.data);
       if (result.id !== 1) return;
       if (result.error || result.result?.exceptionDetails) return done(new Error('Script evaluation failed'));
-      const value=result.result?.result?.value;if(value&&typeof value==='object'){activeHistoryByTarget.set(targetId,typeof value.activeThreadId==='string'&&value.activeThreadId?value.activeThreadId:null);done(null,value.status);}else done(null,value);
+      const value = result.result?.result?.value;
+      if (value && typeof value === 'object') {
+        activeHistoryByTarget.set(targetId, typeof value.activeThreadId === 'string' && value.activeThreadId ? value.activeThreadId : null);
+        if (value.workspaceReady && value.status === 'loaded') notifyReady();
+        handleOpening(value.openingRequest);
+        done(null,value.status);
+      } else done(null,value);
     });
   });
 }

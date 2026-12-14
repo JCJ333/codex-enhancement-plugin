@@ -52,6 +52,25 @@ try {
         ([IO.Path]::GetFullPath((Get-Location).Path) + '\').StartsWith($targetDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
         Set-Location -LiteralPath (Split-Path -Parent $targetDir)
     }
+    $videos = Join-Path $targetDir 'videos'
+    if (Test-Path -LiteralPath $videos -PathType Container) {
+        $bundled = @{}
+        $manifest = Join-Path $targetDir 'SHA256SUMS.txt'
+        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+            foreach ($line in Get-Content -LiteralPath $manifest -Encoding UTF8) {
+                if ($line -match '^([a-f0-9]{64})  videos/(baili(?:-awake)?\.mp4)$') { $bundled[$Matches[2]] = $Matches[1] }
+            }
+        }
+        $personal = @(Get-ChildItem -LiteralPath $videos -Force | Where-Object {
+            $_.PSIsContainer -or -not $bundled.ContainsKey($_.Name) -or (Get-FileHash -LiteralPath $_.FullName).Hash -ne $bundled[$_.Name]
+        })
+        if ($personal.Count) {
+            $savedVideos = Join-Path (Split-Path -Parent $targetDir) ('videos-backup-' + [Guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $savedVideos | Out-Null
+            foreach ($item in $personal) { Move-Item -LiteralPath $item.FullName -Destination $savedVideos }
+            Write-Output "个人视频已保留在 $savedVideos"
+        }
+    }
     Remove-Item -LiteralPath $targetDir -Recurse -Force
     Write-Output "UNINSTALL_OK path=$targetDir"
 } catch {
