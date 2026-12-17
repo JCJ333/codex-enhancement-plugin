@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='1.0.2', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='1.0.3', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
   const metricsPositionKey = 'diy-thread-metrics-position';
   const metricsPositions = [['right','右上角'], ['left','左上角'], ['hidden','隐藏']];
   let metricsPosition = 'right';

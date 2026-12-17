@@ -147,11 +147,14 @@
     }
     groups.sort((a,b)=>b.value-a.value);
     const map=el('div','board-map'),keys=el('div','board-map-keys');
+    map.addEventListener('mouseleave',()=>{delete map.dataset.hovered;for(const tile of map.querySelectorAll('.board-tile'))delete tile.dataset.hover;});
     layoutTiles(groups,0,0,100,100,(g,x,y,w,h)=>{
       const select=()=>{if(g.remaining)return;drill=drill===g.label?null:g.label;draw();};
       const label=g.label+' · '+fmt(g.value)+' Token · '+(100*g.value/totalWindow).toFixed(1)+'%';
       const cell=button('',select,'board-tile');
       cell.dataset.remaining=String(!!g.remaining);
+      cell.addEventListener('mouseenter',()=>{map.dataset.hovered='true';for(const tile of map.querySelectorAll('.board-tile'))delete tile.dataset.hover;cell.dataset.hover='true';});
+      cell.addEventListener('mouseleave',()=>{delete map.dataset.hovered;delete cell.dataset.hover;});
       Object.assign(cell.style,{left:x+'%',top:y+'%',width:w+'%',height:h+'%'});
       const title=el('span','',g.label);
       cell.append(title,el('b','',short(g.value)));
