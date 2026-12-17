@@ -88,11 +88,11 @@
   }
   let grouping='kind', drill=null, ranking='tool', timingId=null;
   const categories={
-    base:['基础指令','Base instructions','#9663d4'],system:['系统指令','Instructions','#784dd8'],
-    user:['用户提问','Prompts','#3979de'],answer:['历史回复','Replies','#3189ac'],
-    summary:['压缩摘要','Summary','#179683'],rules:['项目规则','Project rules','#bb5baf'],
-    call:['工具参数','Tool inputs','#ce9325'],result:['工具结果','Tool results','#e77639'],
-    unknown:['未归类','Unattributed','#808894']
+    base:['基础指令','Base instructions','#c8b4e9'],system:['系统指令','Instructions','#bca2e7'],
+    user:['用户提问','Prompts','#a9c6f5'],answer:['历史回复','Replies','#b5d2e6'],
+    summary:['压缩摘要','Summary','#a6ded0'],rules:['项目规则','Project rules','#d7b8df'],
+    call:['工具参数','Tool inputs','#ead7a9'],result:['工具结果','Tool results','#f0c3a8'],
+    unknown:['未归类','Unattributed','#aeb7c2'],remaining:['剩余空间','Remaining','#d8dee6']
   };
   const questionLabel=seq=>Number.isInteger(seq)?tr('第 ','Q')+(seq+1)+tr(' 条',''):tr('无轮次','Unlinked');
   function tileGroups(parts) {
@@ -102,7 +102,7 @@
       let label=tr(kind[0],kind[1]),color=kind[2];
       if(grouping==='turn' && Number.isInteger(part.seq)){
         label=questionLabel(part.seq);
-        color=['#4081df','#209d91','#6a62d3','#be6593'][part.seq%4];
+        color=['#a8c5f5','#b2dcd4','#c8b4e9','#e1bfd3'][part.seq%4];
       }else if(grouping==='tool'){
         label=part.tool||tr('其他输入','Other input');
         if(!part.tool)color='#808894';
@@ -113,9 +113,10 @@
       groups.set(label,group);
     }
     const sorted=[...groups.values()].sort((a,b)=>b.value-a.value);
-    if(sorted.length>9){
-      const rest=sorted.splice(8);
-      sorted.push({label:tr('其余 ','More · ')+rest.length,color:'#838994',
+    const limit=grouping==='turn'?24:9;
+    if(sorted.length>limit){
+      const rest=sorted.splice(limit-1);
+      sorted.push({label:tr('其余 ','More · ')+rest.length,color:'#c4cbd3',
         value:rest.reduce((sum,g)=>sum+g.value,0),parts:rest.flatMap(g=>g.parts)});
     }
     return sorted;
@@ -123,9 +124,10 @@
   // Split near half the weight along the longer axis. CSS hides labels on narrow tiles.
   function layoutTiles(items,x,y,w,h,render){
     if(items.length===1){render(items[0],x,y,w,h);return;}
-    const sum=items.reduce((n,g)=>n+g.value,0);
-    let weight=items[0].value,cut=1;
-    while(cut<items.length-1 && weight+items[cut].value/2<sum/2)weight+=items[cut++].value;
+    const weightOf=g=>Number.isFinite(g.layoutValue)?g.layoutValue:g.value;
+    const sum=items.reduce((n,g)=>n+weightOf(g),0);
+    let weight=weightOf(items[0]),cut=1;
+    while(cut<items.length-1 && weight+weightOf(items[cut])/2<sum/2)weight+=weightOf(items[cut++]);
     const share=weight/sum;
     const dx=w*2>=h?w*share:0,dy=dx?0:h*share;
     layoutTiles(items.slice(0,cut),x,y,dx||w,dy||h,render);
@@ -135,14 +137,21 @@
     if(!sample?.parts?.length || sample.input!==metric.lastRequest?.input_tokens)return;
     const section=block(tr('上下文构成','Context breakdown')+' · '+tr('估算','Estimated'));
     section.classList.add('board-composition');
-    const modes=[['kind','内容','Content'],['turn','提问','Question'],['tool','工具','Tool']];
+    const modes=[['kind','内容','Content'],['turn','轮次','Turns'],['tool','工具','Tool']];
     strip(section,modes.map(([id,zh,en])=>[tr(zh,en),grouping===id,()=>{grouping=id;drill=null;draw();}]));
+    const totalWindow=sample.window||sample.input;
     const groups=tileGroups(sample.parts);
+    if(Number.isFinite(sample.remaining)&&sample.remaining>0&&sample.window>sample.input){
+      groups.push({label:tr('剩余空间','Remaining'),color:categories.remaining[2],value:sample.remaining,
+        layoutValue:Math.min(sample.remaining,sample.input/2),parts:[],remaining:true});
+    }
+    groups.sort((a,b)=>b.value-a.value);
     const map=el('div','board-map'),keys=el('div','board-map-keys');
     layoutTiles(groups,0,0,100,100,(g,x,y,w,h)=>{
-      const select=()=>{drill=drill===g.label?null:g.label;draw();};
-      const label=g.label+' · '+fmt(g.value)+' Token · '+(100*g.value/sample.input).toFixed(1)+'%';
+      const select=()=>{if(g.remaining)return;drill=drill===g.label?null:g.label;draw();};
+      const label=g.label+' · '+fmt(g.value)+' Token · '+(100*g.value/totalWindow).toFixed(1)+'%';
       const cell=button('',select,'board-tile');
+      cell.dataset.remaining=String(!!g.remaining);
       Object.assign(cell.style,{left:x+'%',top:y+'%',width:w+'%',height:h+'%'});
       const title=el('span','',g.label);
       cell.append(title,el('b','',short(g.value)));
@@ -153,14 +162,15 @@
         node.setAttribute('aria-label',label);
         node.setAttribute('aria-pressed',String(drill===g.label));
       }
+      if(g.remaining)key.disabled=true;
       map.append(cell);
       keys.append(key);
     });
     section.append(map,keys);
-    const chosen=groups.find(g=>g.label===drill);
+    const chosen=groups.find(g=>g.label===drill&&!g.remaining);
     if(chosen){
       const detail=el('div','board-map-items');
-      smallRow(detail,chosen.label,fmt(chosen.value)+' · '+(chosen.value/sample.input*100).toFixed(1)+'%');
+      smallRow(detail,chosen.label,fmt(chosen.value)+' · '+(chosen.value/totalWindow*100).toFixed(1)+'%');
       for(const part of [...chosen.parts].sort((a,b)=>b.value-a.value)){
         const kind=categories[part.kind]||categories.unknown;
         const name=[part.tool,tr(kind[0],kind[1]),questionLabel(part.seq)].filter(Boolean).join(' · ');
@@ -168,6 +178,8 @@
       }
       section.append(detail);
     }
+    smallRow(section,tr('已用 / 窗口','Used / window'),fmt(sample.input)+' / '+fmt(totalWindow)+' Token');
+    if(Number.isFinite(sample.remaining))smallRow(section,tr('剩余空间','Remaining'),fmt(sample.remaining)+' Token · '+(sample.remaining/totalWindow*100).toFixed(1)+'%');
     if(sample.images)small(section,tr('图片数量 ','Images ')+sample.images+tr(' · 占用未单列',' · tokens unavailable'));
     small(section,sample.scaled?tr('估算超出实报，已按输入总量等比缩放','Estimates scaled to reported input'):
       tr('按可见文本估算，差额计入未归类','Visible text estimate. Remainder unattributed.'));
@@ -188,26 +200,47 @@
     }
     select.onchange=()=>{timingId=select.value;draw();};
     section.append(select);
-    function lane(label,ranges,color){
-      const track=el('div','board-lane');
-      track.append(el('span','',label));
-      const line=el('div');
-      for(const [start,end] of ranges){
-        if(!Number.isFinite(start)||start>t.ms||end<0)continue;
-        const mark=el('i');
-        mark.style.left=100*Math.max(0,start)/t.ms+'%';
-        mark.style.width=100*(Math.min(t.ms,end)-Math.max(0,start))/t.ms+'%';
-        mark.style.background=color;
-        line.append(mark);
+    const durationMs=Math.max(1,t.ms);
+    const intervals=(t.intervals||[]).map(item=>({
+      start:Math.max(0,Math.min(durationMs,item.start-t.start)),
+      end:Math.max(0,Math.min(durationMs,item.end-t.start)),
+      name:item.name||item.kind||tr('工具','Tool'),kind:item.kind
+    })).filter(item=>item.end>item.start);
+    const boundaries=new Set([0,durationMs]);
+    for(const item of intervals){boundaries.add(item.start);boundaries.add(item.end);}
+    const cuts=[...boundaries].sort((a,b)=>a-b);
+    const segments=[];
+    for(let i=0;i<cuts.length-1;i++){
+      const start=cuts[i],end=cuts[i+1];
+      const active=intervals.filter(item=>item.start<end&&item.end>start);
+      const first=Number.isFinite(t.first)?Math.min(durationMs,Math.max(0,t.first)):0;
+      let label,color,kind;
+      if(active.length){
+        label=[...new Set(active.map(item=>item.name))].join(' · ');
+        color='var(--board-output)';kind='tool';
+      }else if(start===0 && end<=first){
+        label=tr('首字等待','First token');color='var(--meter-accent)';kind='first';
+      }else{
+        label=tr('服务器处理','Server processing');color='var(--board-cache)';kind='server';
       }
-      track.append(line);
-      section.append(track);
+      segments.push({start,end,label,color,kind});
     }
-    if(Number.isFinite(t.first))lane(tr('首字等待','First token'),[[0,t.first]],'var(--meter-accent)');
-    const points=(b.points||[]).filter(p=>p.turn===t.id && Number.isFinite(p.time));
-    if(points.length)lane(tr('用量上报','Usage'),points.map(p=>[p.time-t.start,p.time-t.start]),'var(--board-cache)');
-    if(t.intervals?.length)lane(tr('工具执行','Tools'),t.intervals.map(([a,z])=>[a-t.start,z-t.start]),'var(--board-output)');
-    smallRow(section,'0 s',duration(t.ms));
+    const total=segments.reduce((sum,item)=>sum+item.end-item.start,0)||durationMs;
+    const stack=el('div','board-timeline-stack');
+    for(const item of segments){
+      const mark=el('button','board-timeline-segment');
+      mark.type='button';mark.title=item.label+' · '+duration(item.end-item.start)+' · '+(100*(item.end-item.start)/total).toFixed(1)+'%';
+      mark.style.width=(100*(item.end-item.start)/total)+'%';mark.style.background=item.color;
+      mark.setAttribute('aria-label',mark.title);stack.append(mark);
+    }
+    section.append(stack);
+    const legend=el('div','board-timeline-legend');
+    for(const item of segments){
+      const r=el('div');r.append(el('i','',));r.firstChild.style.background=item.color;
+      r.append(el('span','',item.label),el('b','',duration(item.end-item.start)+' · '+(100*(item.end-item.start)/total).toFixed(1)+'%'));legend.append(r);
+    }
+    section.append(legend);
+    small(section,tr('分段合计 100%','Segment total 100%')+' · '+duration(total));
     if(canJump(t.question))section.append(button(tr('跳到原提问','Go to question'),()=>go(t.question),'board-link'));
     body.append(section);
   }
@@ -262,6 +295,11 @@
     if(!(point?.input>0) || !Number.isFinite(point.cached) || point.cached<0 || point.cached>point.input)return null;
     return point.cached/point.input;
   }
+  function chartFrame(chart,labels){
+    const frame=el('div','board-chart-frame'),axis=el('div','board-axis');
+    for(const label of labels)axis.append(el('span','',label));
+    frame.append(axis,chart);return frame;
+  }
   function trend(b) {
     const c=block(tr('上下文趋势','Context trend'));
     strip(c,[[tr('按请求','Requests'),!byTurn,()=>{byTurn=false;selection=null;draw();}],[tr('按轮','Turns'),byTurn,()=>{byTurn=true;selection=null;draw();}],[tr('增量 Δ','Change Δ'),delta,()=>{delta=!delta;draw();}]]);
@@ -280,7 +318,7 @@
     if(series.length){
       const chart=el('div','board-bars');chart.dataset.trend='';const max=Math.max(...series.map(p=>Math.abs(p.value)),1);
       series.forEach((p,i)=>{const bar=button('',()=>{selection=p.index;draw();},'board-bar');bar.dataset.negative=String(p.value<0);bar.setAttribute('aria-pressed',String(p===selected));bar.setAttribute('aria-label',(i+1)+' · '+fmt(p.value)+' Token');const line=el('i');line.style.height=Math.max(3,Math.abs(p.value)/max*100)+'%';bar.append(line);chart.append(bar);});
-      c.append(chart);
+      c.append(chartFrame(chart,[short(max),short(max/2),'0']));
       const drops=series.some(p=>p.drop>=0.2);
       small(c,drops?tr('缓存命中率 · 红点标记下降 ≥20 个百分点','Cache hit rate · red dots mark drops ≥20 pp'):tr('缓存命中率','Cache hit rate'));
       const cache=el('div','board-bars board-cache-bars');
@@ -296,9 +334,17 @@
         }
         cache.append(bar);
       }
-      c.append(cache);
+      c.append(chartFrame(cache,['100%','50%','0%']));
       const p=selected;
       const label=questionLabel(p.seq)+' · '+(byTurn?tr('轮末','Turn end'):tr('请求','Request'))+' '+(p.index+1)+' / '+points.length;
+      const chooser=el('select','board-point-select');
+      chooser.setAttribute('aria-label',tr('选择请求','Select request'));
+      for(let i=0;i<points.length;i++){
+        const option=el('option','',questionLabel(points[i].seq)+' · '+short(points[i].input));
+        option.value=String(i);option.selected=i===index;chooser.append(option);
+      }
+      chooser.onchange=()=>{selection=Number(chooser.value);draw();};
+      c.append(chooser);
       const controls=el('div','board-segment');
       for(const [text,next] of [[tr('上一条','Previous'),index-1],[tr('下一条','Next'),index+1],[tr('最新','Latest'),null]]){
         const control=button(text,()=>{selection=next;draw();});

@@ -82,7 +82,9 @@ function contextSnapshot(s) {
       assigned+=part.value;
     }
   } else if (sum<sample.input) parts.push({kind:'unknown',value:sample.input-sum});
-  return {parts:parts.filter(p=>p.value>0),images:sample.images,scaled:sum>sample.input,input:sample.input};
+  const window=Number.isFinite(sample.window)&&sample.window>0?sample.window:null;
+  return {parts:parts.filter(p=>p.value>0),images:sample.images,scaled:sum>sample.input,input:sample.input,
+    window,remaining:window?Math.max(0,window-sample.input):null};
 }
 function turn(s,id) {
   if (!id) return null;
@@ -98,7 +100,7 @@ function usagePoint(s,row,p,usage,key,seq,time) {
   entry.model=p.model||entry.model;
   if(s.pendingTools.size)entry.tools=[...s.pendingTools];
   s.pendingTools.clear();
-  s.sample={input:entry.input,end:s.boundary??s.parts.length,images:s.images};
+  s.sample={input:entry.input,end:s.boundary??s.parts.length,images:s.images,window:entry.window||s.window};
   s.boundary=null;
   const compression=s.compactions.at(-1);
   if (compression && compression.after==null) compression.after=entry.input;
@@ -193,13 +195,13 @@ function collect(s,e,sequence,userSequence) {
   if(it.id)s.items.add(it.type+':'+it.id);
   if(!['CommandExecution','FileChange','ImageView','WebSearch','Extension','CollabAgentToolCall'].includes(it.type))return;
   const a={kind:it.type,seq:row?.question??sequence,turn:row?.id,time,start:p.started_at_ms,end:p.completed_at_ms,ms:ms(it.duration)??it.durationMs??null};
-  if(row && Number.isFinite(a.start) && Number.isFinite(a.end) && a.end>a.start){
-    (row.intervals??=[]).push([a.start,a.end]);
-  }
   if(it.type==='CommandExecution'){
     a.name=String(it.parsed_cmd?.[0]?.cmd || (Array.isArray(it.command)?it.command.at(-1):it.command)||'').replace(/\s+/g,' ').slice(0,160);
     a.failed=Number.isInteger(it.exit_code)?it.exit_code!==0:/fail|error/i.test(it.status||'');
   }else a.name=it.kind||it.query||it.type;
+  if(row && Number.isFinite(a.start) && Number.isFinite(a.end) && a.end>a.start){
+    (row.intervals??=[]).push({start:a.start,end:a.end,name:a.name,kind:a.kind});
+  }
   const files=it.type==='FileChange'?Object.keys(it.changes||{}):it.type==='ImageView'?[it.path]:(it.parsed_cmd||[]).map(c=>c.path);
   for(const f of files.filter(f=>typeof f==='string'&&f)){const name=f.split(/[\\/]/).pop();const key=f;s.files.set(key,{name,changed:it.type==='FileChange'||s.files.get(key)?.changed===true,kind:it.type,count:(s.files.get(key)?.count||0)+1,seq:a.seq});}
   s.activity.push(a);
