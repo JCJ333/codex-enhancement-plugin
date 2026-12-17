@@ -2,7 +2,7 @@
 param([switch]$CheckOnly)
 
 $ErrorActionPreference = 'Stop'
-$packageVersion = '1.0.0'
+$packageVersion = '1.0.1'
 $bundleDir = $PSScriptRoot
 $installDir = Join-Path $bundleDir 'installed'
 $markerName = '.codex-enhancement-install'

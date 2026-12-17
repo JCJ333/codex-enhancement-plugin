@@ -189,7 +189,8 @@ function readConversationHistory(file,task,db){
       for (const entry of historyEntries(lines, db, cached)) {
         collectThreadMetrics(cached.metrics,entry);
         cached.dashboard ||= dashboard.createSession();
-        dashboard.collect(cached.dashboard,entry,cached.active?.sequence ?? null);
+        const visibleUser=messageText(entry,'user');
+        dashboard.collect(cached.dashboard,entry,cached.active?.sequence ?? null,visibleUser?cached.count:null);
         const payload = entry.payload;
         if (entry.type === 'event_msg' && ['task_started', 'task_complete'].includes(payload?.type)) {
           cached.pendingUser = null;
@@ -209,7 +210,7 @@ function readConversationHistory(file,task,db){
         }
         if (entry.type === 'response_item' && payload?.type === 'message' && payload.role === 'user') {
           cached.pendingUser = null;
-          const user = messageText(entry, 'user');
+          const user = visibleUser;
           if (!user) continue;
           if (cached.dashboard.active) dashboard.turn(cached.dashboard,cached.dashboard.active).question = cached.count;
           const turn = {id:payload.id || entry.timestamp+'-'+cached.count, user:user.slice(0,50000), assistant:'', task,
@@ -227,6 +228,21 @@ function readConversationHistory(file,task,db){
   }
   cached.lastUsed=Date.now();conversationHistoryCache.set(file,cached);return cached.items;
 }
+function configuredWindow() {
+  try {
+    const home=process.env.CODEX_HOME || path.join(os.homedir(),'.codex');
+    const lines=fs.readFileSync(path.join(home,'config.toml'),'utf8').split(/\r?\n/);
+    for(const line of lines){
+      if(/^\s*\[/.test(line))break;
+      const value=line.match(/^\s*model_context_window\s*=\s*([0-9_]+)\s*(?:#.*)?$/);
+      if(value){
+        const size=Number(value[1].replaceAll('_',''));
+        if(Number.isSafeInteger(size)&&size>0)return size;
+      }
+    }
+  } catch {}
+  return null;
+}
 function inputHistorySnapshot(db,threadId,resolveProject,projectless){
   if(!threadId)return {};
   const active=db.prepare(`SELECT id,cwd,project_id FROM threads WHERE id = ? AND archived = 0 AND ${USER_THREAD_FILTER} LIMIT 1`).get(threadId);if(!active)return {};
@@ -242,7 +258,7 @@ function inputHistorySnapshot(db,threadId,resolveProject,projectless){
   if(board){
     try {board.agents=db.prepare('SELECT t.agent_nickname AS name,t.agent_role AS role,e.status,t.created_at AS started,t.updated_at AS updated FROM thread_spawn_edges e JOIN threads t ON t.id=e.child_thread_id WHERE e.parent_thread_id=? ORDER BY t.created_at').all(threadId);} catch {board.agents=[];}
   }
-  return {inputHistory:items, metrics:m ? {total:m.total, lastRequest:m.lastRequest, contextWindow:m.contextWindow, previous:m.previous,board} : null};
+  return {inputHistory:items, metrics:m ? {total:m.total, lastRequest:m.lastRequest, contextWindow:session?.window||configuredWindow(), previous:m.previous,board} : null};
 }
 function timeSnapshot(historyThreadId) {
   const file = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'state_5.sqlite');

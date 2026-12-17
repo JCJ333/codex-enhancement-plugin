@@ -3,7 +3,86 @@ const fs = require('node:fs');
 const readline = require('node:readline');
 
 function createSession() {
-  return {turns:new Map(), requests:new Map(), items:new Set(), activity:[], compactions:[], files:new Map(), model:null, active:null};
+  return {turns:new Map(), requests:new Map(), items:new Set(), activity:[], compactions:[], files:new Map(), model:null, active:null,
+    parts:[], calls:new Map(), outputs:[], messageSeq:new Map(), pendingTools:new Set(), images:0, base:0, window:null};
+}
+// Keep numeric estimates only. Never forward tool bodies or encoded images to the panel.
+function estimate(text) {
+  if (typeof text !== 'string' || !text) return 0;
+  const ascii = text.replace(/[^\x00-\x7f]/g,'').length;
+  return Math.ceil(ascii / 4 + (text.length - ascii) * 0.8);
+}
+function recordItem(s, item, seq, replay=false) {
+  if (!item) return;
+  const call = ['function_call','custom_tool_call'].includes(item.type);
+  const result = ['function_call_output','custom_tool_call_output'].includes(item.type);
+  const generated = call || item.role==='assistant' || ['reasoning','web_search_call'].includes(item.type);
+  if (!replay && generated && s.boundary==null) s.boundary=s.parts.length;
+  if (!generated && !replay) s.boundary=null;
+  function add(kind, text, tool) {
+    const value=estimate(text);
+    if (value) s.parts.push({kind,seq,value,tool});
+    return value;
+  }
+  if (call) {
+    const tool=String(item.name||'tool').slice(0,80);
+    if (!replay) s.pendingTools.add(tool);
+    if (item.call_id) s.calls.set(item.call_id,{tool,seq});
+    add('call',item.arguments??item.input,tool);
+  } else if (item.type==='web_search_call') {
+    if (!replay) s.pendingTools.add('web_search');
+  } else if (result) {
+    const source=s.calls.get(item.call_id);
+    const tool=source?.tool||'tool';
+    seq=source?.seq??seq;
+    const content=Array.isArray(item.output)?item.output:[item.output];
+    let value=0;
+    for (const part of content) {
+      if (part?.type==='input_image') s.images++;
+      else value+=add('result',typeof part==='string'?part:part?.text,tool);
+    }
+    if (!replay && value) s.outputs.push({tool,seq,value});
+  } else if (item.type==='message' && Array.isArray(item.content)) {
+    for (const part of item.content) {
+      if (part?.type==='input_image') {s.images++;continue;}
+      const text=part?.text;
+      if (!text) continue;
+      let kind='system';
+      if (item.role==='assistant') kind='answer';
+      if (item.role==='user') {
+        if (/^\s*# AGENTS\.md instructions/i.test(text)) kind='rules';
+        else if (/^\s*Another language model started/i.test(text)) kind='summary';
+        else if (!/^\s*<(environment_context|permissions|app-context|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|external_codex_apps_open_page)/i.test(text)) kind='user';
+      }
+      add(kind,text);
+    }
+  } else if (item.type==='compaction') add('summary',item.summary);
+}
+function contextSnapshot(s) {
+  const sample=s.sample;
+  if (!sample || !Number.isFinite(sample.input) || sample.input<=0) return null;
+  const groups=new Map();
+  let sum=0;
+  for (let i=0;i<sample.end;i++) {
+    const part=s.parts[i];
+    const key=JSON.stringify([part.kind,part.seq,part.tool]);
+    const group=groups.get(key)||{...part,value:0};
+    group.value+=part.value;
+    groups.set(key,group);
+    sum+=part.value;
+  }
+  if (!sum && !sample.images) return null;
+  const parts=[...groups.values()];
+  // Cumulative rounding keeps the sum equal to the reported input, even after scaling.
+  if (sum>sample.input) {
+    let raw=0,assigned=0;
+    for (const part of parts) {
+      raw+=part.value;
+      part.value=Math.round(raw*sample.input/sum)-assigned;
+      assigned+=part.value;
+    }
+  } else if (sum<sample.input) parts.push({kind:'unknown',value:sample.input-sum});
+  return {parts:parts.filter(p=>p.value>0),images:sample.images,scaled:sum>sample.input,input:sample.input};
 }
 function turn(s,id) {
   if (!id) return null;
@@ -14,28 +93,74 @@ function ms(d) { return Number.isFinite(d?.secs) ? d.secs*1000+(d.nanos||0)/1e6 
 function usagePoint(s,row,p,usage,key,seq,time) {
   if (!usage || s.requests.has(key)) return;
   const entry={input:usage.input_tokens, output:usage.output_tokens, cached:usage.cached_input_tokens, seq, time, turn:row?.id, window:s.window, model:row?.model||s.model};
+  entry.reasoning=usage.reasoning_output_tokens;
+  entry.effort=row?.effort;
+  entry.model=p.model||entry.model;
+  if(s.pendingTools.size)entry.tools=[...s.pendingTools];
+  s.pendingTools.clear();
+  s.sample={input:entry.input,end:s.boundary??s.parts.length,images:s.images};
+  s.boundary=null;
+  const compression=s.compactions.at(-1);
+  if (compression && compression.after==null) compression.after=entry.input;
+  s.lastPoint=entry;
   s.requests.set(key,entry);
   if(row){row.requests++;row.input=entry.input;row.consumed=(row.consumed||0)+(usage.total_tokens||0);}
 }
-function collect(s,e,sequence) {
+function collect(s,e,sequence,userSequence) {
   const p=e.payload||{}, time=Date.parse(e.timestamp);
-  if(e.type==='turn_context'){s.model=p.model||s.model;s.active=p.turn_id||s.active;const r=turn(s,s.active);if(r)r.model=s.model;return;}
-  if(e.type==='session_meta'){s.window=p.context_window||s.window;return;}
-  if(p.type==='task_started'){s.active=p.turn_id;s.window=p.model_context_window||s.window;turn(s,s.active);return;}
+  if (e.type==='response_item') {
+    if (userSequence!=null && p.id) s.messageSeq.set(p.id,userSequence);
+    recordItem(s,p,userSequence??(p.role==='user'?null:sequence));
+    return;
+  }
+  if(e.type==='turn_context'){
+    if (p.model && s.model && p.model!==s.model && !s.startedWindow) s.window=null;
+    s.model=p.model||s.model;
+    s.active=p.turn_id||s.active;
+    const r=turn(s,s.active);
+    if(r){r.model=s.model;r.effort=p.effort;}
+    s.startedWindow=null;
+    return;
+  }
+  if(e.type==='session_meta'){
+    s.window=p.context_window>0?p.context_window:null;
+    s.base=estimate(p.base_instructions?.text??p.base_instructions);
+    s.parts=s.parts.filter(part=>part.kind!=='base');
+    if(s.base)s.parts.push({kind:'base',value:s.base});
+    return;
+  }
+  if(p.type==='task_started'){
+    s.active=p.turn_id;
+    s.pendingTools.clear();
+    s.boundary=null;
+    s.startedWindow=p.model_context_window;
+    if(s.startedWindow>0)s.window=s.startedWindow;
+    const current=turn(s,s.active);
+    if(current)current.start=time;
+    return;
+  }
   const row=turn(s,p.turn_id||s.active);
   if(e.type==='token_usage_record'){
     // Some releases emit a token_count mirror immediately before the canonical record.
     const legacy='legacy:'+p.thread_token_usage?.total_tokens;
-    if(s.requests.has(legacy)){const prev=s.requests.get(legacy);s.requests.delete(legacy);const old=s.turns.get(prev.turn);if(old){old.requests--;old.consumed-=prev.total||0;}}
+    const mirror=s.requests.get(legacy);
+    if(mirror){
+      s.requests.delete(legacy);
+      const old=s.turns.get(mirror.turn);
+      if(old){old.requests--;old.consumed-=mirror.total||0;}
+      if(s.lastPoint===mirror)s.boundary=s.sample?.end;
+    }
     const key=p.response_id||'cumulative:'+p.thread_token_usage?.total_tokens;
     usagePoint(s,row,p,p.usage,key,row?.question??sequence,time);
+    if(mirror?.tools && s.requests.has(key))s.requests.get(key).tools=mirror.tools;
     if(row&&Number.isFinite(p.turn_token_usage?.output_tokens))row.output=p.turn_token_usage.output_tokens;
     s.lastCanonical=p.thread_token_usage?.total_tokens;
     return;
   }
   if(p.type==='token_count'&&p.info){
-    s.window=p.info.model_context_window||s.window;
+    if(p.info.model_context_window>0)s.window=p.info.model_context_window;
     const n=p.info.total_token_usage?.total_tokens;
+    if(n!=null && n===s.lastCanonical && s.lastPoint)s.lastPoint.window=s.window;
     if(Number.isFinite(n)&&s.lastCanonical!==n){
       const key='legacy:'+n;
       usagePoint(s,row,p,p.info.last_token_usage,key,row?.question??sequence,time);
@@ -43,14 +168,34 @@ function collect(s,e,sequence) {
     }
     return;
   }
-  if(p.type==='task_complete'&&row){row.ms=p.duration_ms;row.first=p.time_to_first_token_ms;return;}
-  if(e.type==='compacted'){s.compactions.push({time,seq:row?.question??sequence});return;}
+  if(p.type==='task_complete'&&row){
+    row.ms=p.duration_ms;
+    row.first=p.time_to_first_token_ms;
+    if(!Number.isFinite(row.start) && Number.isFinite(row.ms))row.start=time-row.ms;
+    return;
+  }
+  if(e.type==='compacted'){
+    const replacement=Array.isArray(p.replacement_history)?p.replacement_history:null;
+    s.compactions.push({time,seq:row?.question??sequence,before:s.lastPoint?.input,retained:replacement?.length});
+    s.parts=s.base?[{kind:'base',value:s.base}]:[];
+    s.images=0;
+    s.boundary=null;
+    s.sample=null;
+    s.calls.clear();
+    s.pendingTools.clear();
+    for(const item of replacement||[])recordItem(s,item,s.messageSeq.get(item?.id),true);
+    if(!replacement && typeof p.message==='string')s.parts.push({kind:'summary',value:estimate(p.message)});
+    return;
+  }
   if(p.type!=='item_completed'||!p.item)return;
   const it=p.item;
   if(it.id&&s.items.has(it.type+':'+it.id))return;
   if(it.id)s.items.add(it.type+':'+it.id);
   if(!['CommandExecution','FileChange','ImageView','WebSearch','Extension','CollabAgentToolCall'].includes(it.type))return;
   const a={kind:it.type,seq:row?.question??sequence,turn:row?.id,time,start:p.started_at_ms,end:p.completed_at_ms,ms:ms(it.duration)??it.durationMs??null};
+  if(row && Number.isFinite(a.start) && Number.isFinite(a.end) && a.end>a.start){
+    (row.intervals??=[]).push([a.start,a.end]);
+  }
   if(it.type==='CommandExecution'){
     a.name=String(it.parsed_cmd?.[0]?.cmd || (Array.isArray(it.command)?it.command.at(-1):it.command)||'').replace(/\s+/g,' ').slice(0,160);
     a.failed=Number.isInteger(it.exit_code)?it.exit_code!==0:/fail|error/i.test(it.status||'');
@@ -69,7 +214,11 @@ function unionMs(events) {
 function snapshot(s) {
   const rows=[...s.turns.values()].filter(r=>r.requests||r.ms!=null||r.question!=null);
   const commands=s.activity.filter(a=>a.kind==='CommandExecution');
+  const totals=new Map();
+  for (const out of s.outputs) totals.set(out.tool,(totals.get(out.tool)||0)+out.value);
+  const toolsBySize=[...totals].map(([tool,value])=>({tool,value})).sort((a,b)=>b.value-a.value);
   return {model:s.model,turns:rows,points:[...s.requests.values()],compactions:s.compactions,activity:s.activity.slice(-250),files:[...s.files.values()].sort((a,b)=>b.count-a.count).slice(0,80),
+    context:contextSnapshot(s), toolsBySize, largestOutputs:[...s.outputs].sort((a,b)=>b.value-a.value).slice(0,12),
     changedFiles:[...s.files.values()].filter(f=>f.changed).map(f=>f.name),
     failures:commands.filter(c=>c.failed).slice(-3).reverse(),slowest:commands.filter(c=>Number.isFinite(c.ms)).sort((a,b)=>b.ms-a.ms).slice(0,3),
     tools:{count:commands.length,failed:commands.filter(c=>c.failed).length,ms:unionMs(commands)}};
