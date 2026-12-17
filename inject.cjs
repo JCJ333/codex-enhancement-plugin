@@ -293,6 +293,7 @@ const logPath = path.join(__dirname, 'probe.log');
 const log = message => fs.appendFileSync(logPath, `${new Date().toISOString()} ${message}\n`);
 let stopping = false;
 process.on('SIGINT', () => { stopping = true; });
+process.on('SIGTERM', () => { stopping = true; });
 async function evaluate(url,targetId) {
   const source = fs.readFileSync(path.join(__dirname, 'sidebar-toggle.js'), 'utf8').replace('/* embedded dashboard */ null',()=>fs.readFileSync(path.join(__dirname,'dashboard-ui.js'),'utf8').trim()).replace('/* dashboard styles */',()=>fs.readFileSync(path.join(__dirname,'dashboard.css'),'utf8'));
   const historyThreadId = activeHistoryByTarget.get(targetId) || null;
@@ -327,20 +328,40 @@ async function evaluate(url,targetId) {
 (async () => {
   log('Watcher started');
   let misses = 0;
+  let lastFailureLog = 0;
+  let lastTargetLog = 0;
   const seen = new Set();
-  while (!stopping && misses < 30) {
+  while (!stopping) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) });
       if (!response.ok) throw new Error('Debugger unavailable');
       const targets = await response.json();
       misses = 0;
-      for (const target of targets) {
+      const appTargets = targets.filter(target => target.type === 'page' && target.url?.startsWith('app://-/') && target.webSocketDebuggerUrl && !/quick-chat|prewarm|avatar-overlay/i.test(target.url));
+      if (!appTargets.length && Date.now() - lastTargetLog > 10000) {
+        lastTargetLog = Date.now();
+        log('Debugger connected but no Codex app page is ready; waiting for reload');
+      }
+      for (const target of appTargets) {
+        try {
         if (target.type !== 'page' || !target.url?.startsWith('app://-/') || !target.webSocketDebuggerUrl) continue;
         if (/quick-chat|prewarm|avatar-overlay/i.test(target.url)) continue;
         const result = await evaluate(target.webSocketDebuggerUrl,target.id);
         if (result === 'loaded' && !seen.has(target.id)) { seen.add(target.id); log('Probe loaded into app page'); }
+        } catch (error) {
+          if (Date.now() - lastFailureLog > 10000) {
+            lastFailureLog = Date.now();
+            log('App page evaluation failed; retrying: ' + String(error?.message || error).slice(0,180));
+          }
+        }
       }
-    } catch { misses++; }
+    } catch (error) {
+      misses++;
+      if (Date.now() - lastFailureLog > 10000) {
+        lastFailureLog = Date.now();
+        log('Debugger unavailable; retry '+misses+' will continue: ' + String(error?.message || error).slice(0,180));
+      }
+    }
     await new Promise(resolve => setTimeout(resolve, 2000));
   }
   log('Watcher stopped');

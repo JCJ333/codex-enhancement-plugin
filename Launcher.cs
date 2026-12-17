@@ -98,17 +98,57 @@ class Launcher {
    if(check){File.WriteAllText(Path.Combine(root,"launcher-check.log"),"CHECK_OK\r\napp="+app+"\r\naumid="+package.Aumid+"\r\nnode="+node+"\r\nversion="+version+"\r\nNo app launched or stopped.\r\n");return;}
    var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((IPEndPoint)listener.LocalEndpoint).Port;listener.Stop();
    uint processId=StartPackaged(package.Aumid,"--remote-debugging-port="+port+" --remote-debugging-address=127.0.0.1");
-   var watcher = new ProcessStartInfo(node, "\"" + Path.Combine(root,"inject.cjs") + "\" " + port) {
-    WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
-   };
-   if (opening.PipeName != null) watcher.EnvironmentVariables["CODEX_PLUGIN_OPENING_PIPE"] = opening.PipeName;
-   using (Process.Start(watcher)) {}
+   Process watcher = StartWatcher(node,root,port,opening.PipeName);
    File.AppendAllText(Path.Combine(root,"launcher.log"),DateTime.Now.ToString("s")+" launcher 1.0.0 app="+app+" aumid="+package.Aumid+" pid="+processId+" port="+port+Environment.NewLine);
    MaximizeOnLaunch(processId);
+   MonitorLifecycle(package,node,root,processId,watcher);
   }catch(Exception e){
    if (opening != null) opening.Cancel();
    if(check){File.WriteAllText(Path.Combine(root,"launcher-check.log"),"CHECK_FAILED "+e.Message);Environment.ExitCode=1;}
    else MessageBox.Show(e.Message,ProductTitle,MessageBoxButtons.OK,MessageBoxIcon.Information);
+  }
+ }
+ static Process StartWatcher(string node,string root,int port,string openingPipe){
+  var watcher = new ProcessStartInfo(node, "\"" + Path.Combine(root,"inject.cjs") + "\" " + port) {
+   WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
+  };
+  if (!String.IsNullOrEmpty(openingPipe)) watcher.EnvironmentVariables["CODEX_PLUGIN_OPENING_PIPE"] = openingPipe;
+  return Process.Start(watcher);
+ }
+ static int NextPort(){
+  var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((IPEndPoint)listener.LocalEndpoint).Port;listener.Stop();return port;
+ }
+ static bool IsAlive(uint processId){
+  try{using(var process=Process.GetProcessById((int)processId))return !process.HasExited;}catch{return false;}
+ }
+ static uint FindReplacement(uint oldProcessId){
+  foreach(Process process in Process.GetProcessesByName("ChatGPT")){
+   try{if(process.Id!=(int)oldProcessId&&!process.HasExited&&process.MainWindowHandle!=IntPtr.Zero)return (uint)process.Id;}
+   finally{process.Dispose();}
+  }
+  return 0;
+ }
+ static void StopWatcher(Process watcher){
+  try{if(watcher!=null&&!watcher.HasExited)watcher.Kill();}catch{}
+  try{if(watcher!=null)watcher.Dispose();}catch{}
+ }
+ static void MonitorLifecycle(PackageInfo package,string node,string root,uint processId,Process watcher){
+  while(true){
+   if(IsAlive(processId)){System.Threading.Thread.Sleep(1500);continue;}
+   uint replacement=0;var wait=Stopwatch.StartNew();
+   while(wait.ElapsedMilliseconds<5000&&replacement==0){replacement=FindReplacement(processId);if(replacement==0)System.Threading.Thread.Sleep(250);}
+   if(replacement==0){StopWatcher(watcher);return;}
+   StopWatcher(watcher);
+   try{
+    int port=NextPort();
+    uint relaunched=StartPackaged(package.Aumid,"--remote-debugging-port="+port+" --remote-debugging-address=127.0.0.1");
+    watcher=StartWatcher(node,root,port,null);
+    File.AppendAllText(Path.Combine(root,"launcher.log"),DateTime.Now.ToString("s")+" launcher-reconnect app="+package.Executable+" pid="+relaunched+" port="+port+Environment.NewLine);
+    processId=relaunched;MaximizeOnLaunch(processId);
+   }catch(Exception error){
+    File.AppendAllText(Path.Combine(root,"launcher.log"),DateTime.Now.ToString("s")+" launcher-reconnect-failed "+error.Message+Environment.NewLine);
+    return;
+   }
   }
  }
  static PackageInfo DiscoverApp(){
