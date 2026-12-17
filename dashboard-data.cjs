@@ -88,7 +88,7 @@ function contextSnapshot(s) {
 }
 function turn(s,id) {
   if (!id) return null;
-  if (!s.turns.has(id)) s.turns.set(id,{id,question:null,requests:0,output:null,ms:null,first:null,model:s.model});
+  if (!s.turns.has(id)) s.turns.set(id,{id,question:null,requests:0,output:null,ms:null,first:null,model:s.model,intervals:[],markers:[]});
   return s.turns.get(id);
 }
 function ms(d) { return Number.isFinite(d?.secs) ? d.secs*1000+(d.nanos||0)/1e6 : null; }
@@ -174,8 +174,10 @@ function collect(s,e,sequence,userSequence) {
     row.ms=p.duration_ms;
     row.first=p.time_to_first_token_ms;
     if(!Number.isFinite(row.start) && Number.isFinite(row.ms))row.start=time-row.ms;
+    if(p.error)row.markers.push({kind:'error',time,message:String(p.error).slice(0,180)});
     return;
   }
+  if(p.type==='turn_aborted'&&row){row.markers.push({kind:'aborted',time});return;}
   if(e.type==='compacted'){
     const replacement=Array.isArray(p.replacement_history)?p.replacement_history:null;
     s.compactions.push({time,seq:row?.question??sequence,before:s.lastPoint?.input,retained:replacement?.length});
@@ -193,18 +195,29 @@ function collect(s,e,sequence,userSequence) {
   const it=p.item;
   if(it.id&&s.items.has(it.type+':'+it.id))return;
   if(it.id)s.items.add(it.type+':'+it.id);
-  if(!['CommandExecution','FileChange','ImageView','WebSearch','Extension','CollabAgentToolCall'].includes(it.type))return;
+  const phase={
+    CommandExecution:['tool','命令执行'],WebSearch:['tool-search','联网搜索'],FileChange:['tool-file','文件修改'],
+    ImageView:['tool-image','图片查看'],Extension:['tool-extension','扩展调用'],CollabAgentToolCall:['tool-agent','协作 Agent'],
+    Reasoning:['reasoning','模型推理'],AgentMessage:['response','模型回复'],ContextCompaction:['compaction','上下文压缩']
+  }[it.type];
+  if(!phase)return;
   const a={kind:it.type,seq:row?.question??sequence,turn:row?.id,time,start:p.started_at_ms,end:p.completed_at_ms,ms:ms(it.duration)??it.durationMs??null};
   if(it.type==='CommandExecution'){
     a.name=String(it.parsed_cmd?.[0]?.cmd || (Array.isArray(it.command)?it.command.at(-1):it.command)||'').replace(/\s+/g,' ').slice(0,160);
     a.failed=Number.isInteger(it.exit_code)?it.exit_code!==0:/fail|error/i.test(it.status||'');
-  }else a.name=it.kind||it.query||it.type;
+  }else if(it.type==='WebSearch')a.name=it.query||it.action?.query||phase[1];
+  else if(it.type==='Reasoning')a.name=phase[1];
+  else if(it.type==='AgentMessage')a.name=phase[1];
+  else if(it.type==='ContextCompaction')a.name=phase[1];
+  else a.name=it.kind||it.query||phase[1]||it.type;
   if(row && Number.isFinite(a.start) && Number.isFinite(a.end) && a.end>a.start){
-    (row.intervals??=[]).push({start:a.start,end:a.end,name:a.name,kind:a.kind});
+    (row.intervals??=[]).push({start:a.start,end:a.end,name:a.name,kind:a.kind,phase:phase[0],phaseLabel:phase[1]});
   }
-  const files=it.type==='FileChange'?Object.keys(it.changes||{}):it.type==='ImageView'?[it.path]:(it.parsed_cmd||[]).map(c=>c.path);
-  for(const f of files.filter(f=>typeof f==='string'&&f)){const name=f.split(/[\\/]/).pop();const key=f;s.files.set(key,{name,changed:it.type==='FileChange'||s.files.get(key)?.changed===true,kind:it.type,count:(s.files.get(key)?.count||0)+1,seq:a.seq});}
-  s.activity.push(a);
+  if(phase[0]==='tool' || phase[0].startsWith('tool-')){
+    const files=it.type==='FileChange'?Object.keys(it.changes||{}):it.type==='ImageView'?[it.path]:(it.parsed_cmd||[]).map(c=>c.path);
+    for(const f of files.filter(f=>typeof f==='string'&&f)){const name=f.split(/[\\/]/).pop();const key=f;s.files.set(key,{name,changed:it.type==='FileChange'||s.files.get(key)?.changed===true,kind:it.type,count:(s.files.get(key)?.count||0)+1,seq:a.seq});}
+    s.activity.push(a);
+  }
 }
 function unionMs(events) {
   const ranges=events.filter(e=>Number.isFinite(e.start)&&Number.isFinite(e.end)&&e.end>=e.start).map(e=>[e.start,e.end]).sort((a,b)=>a[0]-b[0]);

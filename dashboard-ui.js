@@ -207,7 +207,8 @@
     const intervals=(t.intervals||[]).map(item=>({
       start:Math.max(0,Math.min(durationMs,item.start-t.start)),
       end:Math.max(0,Math.min(durationMs,item.end-t.start)),
-      name:item.name||item.kind||tr('工具','Tool'),kind:item.kind
+      name:item.name||item.kind||tr('事件','Event'),kind:item.kind,
+      phase:item.phase||'tool',phaseLabel:item.phaseLabel||tr('工具','Tool')
     })).filter(item=>item.end>item.start);
     const boundaries=new Set([0,durationMs]);
     for(const item of intervals){boundaries.add(item.start);boundaries.add(item.end);}
@@ -218,13 +219,22 @@
       const active=intervals.filter(item=>item.start<end&&item.end>start);
       const first=Number.isFinite(t.first)?Math.min(durationMs,Math.max(0,t.first)):0;
       let label,color,kind;
-      if(active.length){
-        label=[...new Set(active.map(item=>item.name))].join(' · ');
-        color='var(--board-output)';kind='tool';
+      const compaction=active.filter(item=>item.phase==='compaction');
+      const tools=active.filter(item=>item.phase.startsWith('tool'));
+      const reasoning=active.filter(item=>item.phase==='reasoning');
+      const response=active.filter(item=>item.phase==='response');
+      if(compaction.length){
+        label=tr('上下文压缩','Context compaction');color='var(--timeline-compaction)';kind='compaction';
+      }else if(tools.length){
+        label=[...new Set(tools.map(item=>item.name))].join(' · ');color='var(--timeline-tool)';kind='tool';
+      }else if(reasoning.length){
+        label=tr('模型推理','Model reasoning');color='var(--timeline-reasoning)';kind='reasoning';
+      }else if(response.length){
+        label=tr('模型回复','Model response');color='var(--timeline-response)';kind='response';
       }else if(start===0 && end<=first){
-        label=tr('首字等待','First token');color='var(--meter-accent)';kind='first';
+        label=tr('首字等待','First token');color='var(--timeline-first)';kind='first';
       }else{
-        label=tr('服务器处理','Server processing');color='var(--board-cache)';kind='server';
+        label=tr('服务器等待','Server wait');color='var(--timeline-server)';kind='server';
       }
       segments.push({start,end,label,color,kind});
     }
@@ -237,12 +247,50 @@
       mark.setAttribute('aria-label',mark.title);stack.append(mark);
     }
     section.append(stack);
-    const legend=el('div','board-timeline-legend');
+    const totals=new Map(),kindLabels={
+      first:tr('首字等待','First token'),server:tr('服务器等待','Server wait'),tool:tr('工具执行','Tool execution'),
+      reasoning:tr('模型推理','Model reasoning'),response:tr('模型回复','Model response'),compaction:tr('上下文压缩','Context compaction')
+    };
     for(const item of segments){
-      const r=el('div');r.append(el('i','',));r.firstChild.style.background=item.color;
-      r.append(el('span','',item.label),el('b','',duration(item.end-item.start)+' · '+(100*(item.end-item.start)/total).toFixed(1)+'%'));legend.append(r);
+      const previous=totals.get(item.kind)||{label:kindLabels[item.kind]||item.label,color:item.color,value:0};
+      previous.value+=item.end-item.start;totals.set(item.kind,previous);
+    }
+    const legend=el('div','board-timeline-legend');
+    for(const item of totals.values()){
+      const r=el('div');r.append(el('i',''));r.firstChild.style.background=item.color;
+      r.append(el('span','',item.label),el('b','',duration(item.value)+' · '+(100*item.value/total).toFixed(1)+'%'));legend.append(r);
     }
     section.append(legend);
+    const lanes=el('div','board-phase-lanes');
+    const phaseGroups=[
+      ['first',tr('首字等待','First token'),'var(--timeline-first)',segments.filter(item=>item.kind==='first')],
+      ['reasoning',tr('模型推理','Model reasoning'),'var(--timeline-reasoning)',intervals.filter(item=>item.phase==='reasoning')],
+      ['response',tr('模型回复','Model response'),'var(--timeline-response)',intervals.filter(item=>item.phase==='response')],
+      ['tool',tr('工具执行','Tool execution'),'var(--timeline-tool)',intervals.filter(item=>item.phase.startsWith('tool'))],
+      ['compaction',tr('上下文压缩','Context compaction'),'var(--timeline-compaction)',intervals.filter(item=>item.phase==='compaction')],
+      ['server',tr('服务器等待','Server wait'),'var(--timeline-server)',segments.filter(item=>item.kind==='server')]
+    ];
+    for(const [kind,label,color,items] of phaseGroups){
+      if(!items.length)continue;
+      const lane=el('div','board-phase-lane'),name=el('span','',label),track=el('div');
+      for(const item of items){
+        const mark=el('i');
+        mark.style.left=(100*item.start/total)+'%';mark.style.width=(100*(item.end-item.start)/total)+'%';mark.style.background=color;
+        mark.title=(item.name||label)+' · '+duration(item.end-item.start);track.append(mark);
+      }
+      lane.append(name,track);lanes.append(lane);
+    }
+    section.append(lanes);
+    const details=el('div','board-timeline-details');
+    for(const item of intervals.slice().sort((a,b)=>a.start-b.start)){
+      const r=el('div');r.append(el('span','',item.name),el('b','',duration(item.end-item.start)+' · '+(100*(item.end-item.start)/total).toFixed(1)+'%'));details.append(r);
+    }
+    if(details.children.length){const title=el('small','board-note',tr('事件明细','Event details'));section.append(title,details);}
+    if(t.markers?.length){
+      const markers=el('div','board-timeline-markers');
+      for(const marker of t.markers)markers.append(el('small','',marker.kind==='error'?tr('错误','Error'):tr('已中止','Aborted')));
+      section.append(markers);
+    }
     small(section,tr('分段合计 100%','Segment total 100%')+' · '+duration(total));
     if(canJump(t.question))section.append(button(tr('跳到原提问','Go to question'),()=>go(t.question),'board-link'));
     body.append(section);
