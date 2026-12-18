@@ -2,12 +2,13 @@
 param([switch]$CheckOnly)
 
 $ErrorActionPreference = 'Stop'
-$packageVersion = '1.0.5'
+$packageVersion = '1.06'
 $bundleDir = $PSScriptRoot
 $installDir = Join-Path $bundleDir 'installed'
 $markerName = '.codex-enhancement-install'
 $markerPath = Join-Path $installDir $markerName
 $required = @(
+    'pricing.cjs','pricing.json',
     'CodexEnhancementPlugin.exe','Launcher.cs','sidebar-toggle.js','inject.cjs','README.md',
     '卸载.ps1','卸载.cmd','dashboard-data.cjs','dashboard-ui.js','dashboard.css','package.json','Install-CodexEnhancementPlugin.ps1','安装.ps1','安装.cmd','verify-live-update.cjs'
 )
@@ -23,13 +24,12 @@ function Test-DebugPort([int]$Port) {
     } catch { return $false }
 }
 
-function Set-AtomicFile([string]$Source, [string]$Destination) {
+function Set-AtomicFile([string]$Source, [string]$Destination, [string]$Backup) {
     $temp = $Destination + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     Copy-Item -LiteralPath $Source -Destination $temp
     if (Test-Path -LiteralPath $Destination) {
-        $swapBackup = $temp + '.bak'
-        [IO.File]::Replace($temp, $Destination, $swapBackup)
-        [IO.File]::Delete($swapBackup)
+        # The running launcher can stay mapped until Codex exits. Keep its old image in backups.
+        [IO.File]::Replace($temp, $Destination, $Backup)
     } else {
         [IO.File]::Move($temp, $Destination)
     }
@@ -143,7 +143,7 @@ try {
         if (-not (Test-Path -LiteralPath $destination) -or (Get-Sha256 $source) -ne (Get-Sha256 $destination)) { $changedNames += $name }
     }
     if ($changedNames.Count -gt 0) {
-        $backupDir = Join-Path (Join-Path $installDir 'backups') ('package-update-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+        $backupDir = Join-Path (Join-Path $installDir 'backups') ('package-update-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
         $hasOldFiles = $false
         foreach ($name in $changedNames) { if (Test-Path -LiteralPath (Join-Path $installDir $name)) { $hasOldFiles = $true } }
         if ($hasOldFiles) {
@@ -154,8 +154,7 @@ try {
             if ($changedNames -notcontains $name) { continue }
             $source = Join-Path $bundleDir $name
             $destination = Join-Path $installDir $name
-            if (Test-Path -LiteralPath $destination) { Copy-Item -LiteralPath $destination -Destination (Join-Path $backupDir $name) -Force }
-            Set-AtomicFile $source $destination
+            Set-AtomicFile $source $destination (Join-Path $backupDir $name)
         }
     }
     $legacyVideo = Join-Path $installDir 'baili.mp4'
@@ -188,7 +187,7 @@ try {
         $shortcut.Save()
     }
 
-    $injectChanged = ($oldInjectorHash -and $oldInjectorHash -ne $newInjectorHash) -or ($changedNames -contains 'dashboard-data.cjs')
+    $injectChanged = ($oldInjectorHash -and $oldInjectorHash -ne $newInjectorHash) -or ($changedNames -contains 'dashboard-data.cjs') -or ($changedNames -contains 'pricing.cjs') -or ($changedNames -contains 'pricing.json')
     if ($hotPorts.Count -gt 0) {
         if ($injectChanged) {
             foreach ($watcher in $watchers) { Stop-Process -Id $watcher.Id -Force -ErrorAction SilentlyContinue }

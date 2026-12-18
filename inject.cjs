@@ -7,6 +7,7 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Inv
 const { DatabaseSync } = require('node:sqlite');
 const os = require('node:os');
 const dashboard = require(path.join(__dirname,'dashboard-data.cjs'));
+const pricing = require('./pricing.cjs').createPricing(__dirname);
 const {execFile} = require('node:child_process');
 const openingPath = path.join(__dirname, 'opening.json');
 const videoDir = path.join(__dirname, 'videos');
@@ -309,7 +310,7 @@ async function evaluate(url,targetId) {
     const ws = new WebSocket(url);
     const timer = setTimeout(() => { ws.close(); reject(new Error('CDP timeout')); }, 5000);
     const done = (error, value) => { clearTimeout(timer); ws.close(); error ? reject(error) : resolve(value); };
-    ws.addEventListener('open', () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: `(() => { if (!document.body || !window.electronBridge) return 'not-ready'; window.__diyOpeningInfo=${JSON.stringify(openingInfo())};window.__diyRefreshOpening?.(); window.__diyThreadMetrics=${JSON.stringify(snapshot.metrics || null)};window.__diySidebarSnapshotReady=${JSON.stringify(snapshot.ready)};window.__diySidebarProjects=${JSON.stringify(snapshot.projects)}; if(window.__diySidebarRecentRevision!==${JSON.stringify(recentRevision)}){window.__diySidebarTimes=${times};window.__diySidebarRecent=${recent};window.__diySidebarRecentRevision=${JSON.stringify(recentRevision)};} window.__diySidebarRecentProjects=${recentProjects}; window.__diyInputHistoryThreadId=${JSON.stringify(historyThreadId)}; window.__diyInputHistory=${inputHistory}; ${source}\n window.__sidebarToggleProbe?.refreshUI?.(); window.__sidebarToggleProbe?.apply?.(); const activeThreadId=window.__sidebarToggleProbe?.getActiveThreadId?.()||document.querySelector('[data-app-action-sidebar-thread-active="true"]')?.getAttribute('data-app-action-sidebar-thread-id')?.replace(/^local:/,'')||decodeURIComponent(location.pathname.match(/^\\/local\\/([^/?#]+)/)?.[1]||'');const openingRequest=window.__diyOpeningRequest; window.__diyOpeningRequest=null; const workspaceReady=document.visibilityState==='visible' && !!document.querySelector('main,[data-app-shell-header-toolbar],#app-shell-sidebar') && !!window.__sidebarToggleProbe?.version;return {activeThreadId,workspaceReady,openingRequest,status:window.__sidebarToggleProbe?.disposed ? 'disposed' : 'loaded'}; })()`, returnByValue: true } })));
+    ws.addEventListener('open', () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: `(() => { if (!document.body || !window.electronBridge) return 'not-ready'; window.__diyPricing=JSON.parse(${JSON.stringify(JSON.stringify(pricing.snapshot()))});window.__diyOpeningInfo=${JSON.stringify(openingInfo())};window.__diyRefreshOpening?.(); window.__diyThreadMetrics=${JSON.stringify(snapshot.metrics || null)};window.__diySidebarSnapshotReady=${JSON.stringify(snapshot.ready)};window.__diySidebarProjects=${JSON.stringify(snapshot.projects)}; if(window.__diySidebarRecentRevision!==${JSON.stringify(recentRevision)}){window.__diySidebarTimes=${times};window.__diySidebarRecent=${recent};window.__diySidebarRecentRevision=${JSON.stringify(recentRevision)};} window.__diySidebarRecentProjects=${recentProjects}; window.__diyInputHistoryThreadId=${JSON.stringify(historyThreadId)}; window.__diyInputHistory=${inputHistory}; ${source}\n window.__sidebarToggleProbe?.refreshUI?.(); window.__sidebarToggleProbe?.apply?.(); const activeThreadId=window.__sidebarToggleProbe?.getActiveThreadId?.()||document.querySelector('[data-app-action-sidebar-thread-active="true"]')?.getAttribute('data-app-action-sidebar-thread-id')?.replace(/^local:/,'')||decodeURIComponent(location.pathname.match(/^\\/local\\/([^/?#]+)/)?.[1]||'');const refreshPrices=window.__diyRefreshPrices===true;window.__diyRefreshPrices=false;const openingRequest=window.__diyOpeningRequest; window.__diyOpeningRequest=null; const workspaceReady=document.visibilityState==='visible' && !!document.querySelector('main,[data-app-shell-header-toolbar],#app-shell-sidebar') && !!window.__sidebarToggleProbe?.version;return {activeThreadId,workspaceReady,refreshPrices,openingRequest,status:window.__sidebarToggleProbe?.disposed ? 'disposed' : 'loaded'}; })()`, returnByValue: true } })));
     ws.addEventListener('error', () => done(new Error('CDP connection failed')));
     ws.addEventListener('message', event => {
       const result = JSON.parse(event.data);
@@ -318,7 +319,11 @@ async function evaluate(url,targetId) {
       const value = result.result?.result?.value;
       if (value && typeof value === 'object') {
         activeHistoryByTarget.set(targetId, typeof value.activeThreadId === 'string' && value.activeThreadId ? value.activeThreadId : null);
-        if (value.workspaceReady && value.status === 'loaded') notifyReady();
+        if (value.workspaceReady && value.status === 'loaded') {
+          notifyReady();
+          pricing.start();
+        }
+        if (value.refreshPrices === true) void pricing.refresh();
         handleOpening(value.openingRequest);
         done(null,value.status);
       } else done(null,value);

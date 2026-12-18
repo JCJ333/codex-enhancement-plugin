@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "revision": 2026121401,
+  "asOf": "2026-12-14",
+  "currency": "USD",
+  "unit": 1000000,
+  "usdToCny": 6.7057,
+  "fxDate": "2026-12-14",
+  "sources": {
+    "OpenAI": "https://developers.openai.com/api/docs/pricing/",
+    "DeepSeek": "https://api-docs.deepseek.com/quick_start/pricing/",
+    "Kimi": "https://platform.kimi.ai/",
+    "Anthropic": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "Google": "https://ai.google.dev/gemini-api/docs/pricing",
+    "USD/CNY": "https://www.chinamoney.com.cn/chinese/bkccpr/"
+  },
+  "peakHoursBeijing": [[9,12],[14,18]],
+  "holidays": [
+    ["2026-01-01","2026-01-03"], ["2026-02-15","2026-02-23"], ["2026-04-04","2026-04-06"],
+    ["2026-05-01","2026-05-05"], ["2026-06-19","2026-06-21"], ["2026-09-25","2026-09-27"],
+    ["2026-10-01","2026-10-07"], ["2027-01-01","2027-01-03"], ["2027-02-05","2027-02-13"],
+    ["2027-04-03","2027-04-05"], ["2027-05-01","2027-05-05"], ["2027-06-09","2027-06-09"],
+    ["2027-09-15","2027-09-15"], ["2027-10-01","2027-10-07"]
+  ],
+  "aliases": {
+    "deepseek-v4-flash":"deepseek-flash",
+    "deepseek-v4-flash-vision-exp":"deepseek-flash",
+    "deepseek-v4.1-flash":"deepseek-flash",
+    "deepseek-v4.1-flash-1214":"deepseek-flash",
+    "deepseek-v4-pro-0813":"deepseek-v4-pro",
+    "claude-opus-4.6":"claude-opus-4-6",
+    "claude-sonnet-4.6":"claude-sonnet-4-6"
+  },
+  "models": {
+    "gpt-6.3-astra": {"input":8,"cachedInput":0.4,"output":40,"longContext":{"threshold":272000,"input":16,"cachedInput":0.8,"output":60}},
+    "gpt-6.2-astra": {"input":8,"cachedInput":0.4,"output":40,"longContext":{"threshold":272000,"input":16,"cachedInput":0.8,"output":60}},
+    "gpt-6.2-sol": {"input":2,"cachedInput":0.1,"output":10,"longContext":{"threshold":272000,"input":4,"cachedInput":0.2,"output":15}},
+    "gpt-6.1-terra": {"input":1,"cachedInput":0.05,"output":5,"longContext":{"threshold":272000,"input":2,"cachedInput":0.1,"output":7.5}},
+    "gpt-6-luna": {"input":0.1,"cachedInput":0.01,"output":0.5,"longContext":{"threshold":272000,"input":0.2,"cachedInput":0.02,"output":0.75}},
+    "gpt-5.5": {"input":5,"cachedInput":0.5,"output":30,"longContext":{"threshold":272000,"input":10,"cachedInput":1,"output":45}},
+    "gpt-5.4": {"input":2.5,"cachedInput":0.25,"output":15,"longContext":{"threshold":272000,"input":5,"cachedInput":0.5,"output":22.5}},
+    "deepseek-flash": {"input":0.3,"cachedInput":0.006,"output":1.2,"offPeak":{"input":0.15,"cachedInput":0.003,"output":0.6}},
+    "deepseek-v4-pro": {"input":1.32,"cachedInput":0.044,"output":3.96,"offPeak":{"input":0.66,"cachedInput":0.022,"output":1.98}},
+    "kimi-k3.1-pro": {"input":2,"cachedInput":0.2,"output":10},
+    "kimi-k3.1-pro-highspeed": {"input":4,"cachedInput":0.2,"output":20},
+    "kimi-k3": {"input":3,"cachedInput":0.3,"output":15},
+    "claude-opus-5": {"input":5,"cachedInput":0.5,"output":25},
+    "claude-opus-4-6": {"input":5,"cachedInput":0.5,"output":25},
+    "claude-sonnet-5": {"input":2,"cachedInput":0.2,"output":10},
+    "claude-sonnet-4-6": {"input":3,"cachedInput":0.3,"output":15},
+    "claude-haiku-4-5": {"input":1,"cachedInput":0.1,"output":5},
+    "claude-haiku-5-5": {"input":0.1,"cachedInput":0.01,"output":0.5,"longContext":{"threshold":100000,"input":0.5,"cachedInput":0.05,"output":2.5}},
+    "gemini-3.5-flash-lite": {"input":0.3,"cachedInput":0.03,"output":2.5}
+  }
+}

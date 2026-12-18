@@ -7,3 +7,5 @@ usage-private.json
 backups/
 node_modules/
 /installed/
+pricing-cache.json
+pricing-cache.json.*.tmp

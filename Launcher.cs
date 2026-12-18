@@ -9,8 +9,9 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.06")]
 
 class Launcher {
  sealed class PackageInfo {
@@ -99,7 +100,7 @@ class Launcher {
    var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((IPEndPoint)listener.LocalEndpoint).Port;listener.Stop();
    uint processId=StartPackaged(package.Aumid,"--remote-debugging-port="+port+" --remote-debugging-address=127.0.0.1");
    Process watcher = StartWatcher(node,root,port,opening.PipeName);
-   File.AppendAllText(Path.Combine(root,"launcher.log"),DateTime.Now.ToString("s")+" launcher 1.0.0 app="+app+" aumid="+package.Aumid+" pid="+processId+" port="+port+Environment.NewLine);
+   File.AppendAllText(Path.Combine(root,"launcher.log"),DateTime.Now.ToString("s")+" launcher 1.06 app="+app+" aumid="+package.Aumid+" pid="+processId+" port="+port+Environment.NewLine);
    MaximizeOnLaunch(processId);
    MonitorLifecycle(package,node,root,processId,watcher);
   }catch(Exception e){

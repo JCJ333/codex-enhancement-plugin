@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='1.0.5', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='1.06', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
   const metricsPositionKey = 'diy-thread-metrics-position';
   const metricsPositions = [['right','右上角'], ['left','左上角'], ['hidden','隐藏']];
   let metricsPosition = 'right';
@@ -452,8 +452,8 @@
   closeMetrics.onclick = () => { metricsDetails.hidePopover(); lastMeterTrigger?.focus({preventScroll:true}); };
   const cells = [...metricsDetails.querySelectorAll('[data-label],[data-value]')];
   const meterFills=Object.fromEntries([...metricsDetails.querySelectorAll('[data-fill]')].map(n=>[n.dataset.fill,n]));
-  const types = ['context','speed','total'];
-  const meterPages={context:'overview',speed:'timing',total:'history'};
+  const types = ['context','speed','total','cost'];
+  const meterPages={context:'overview',speed:'timing',total:'history',cost:'cost'};
   for (const type of types) {
     const pill = document.createElement('button');
     pill.type='button';pill.dataset.meter=type;
@@ -474,6 +474,11 @@
   }
   const buildDashboard = /* embedded dashboard */ null;
   const dashboardView = buildDashboard?.({panel:metricsDetails,language:()=>uiLanguage,question:historyQuestion,
+    onCost(value,label){
+      const pill=metricsButton.querySelector('[data-meter="cost"]');
+      if(pill.lastElementChild.textContent!==value)pill.lastElementChild.textContent=value;
+      pill.setAttribute('aria-label',label);
+    },
     jump:item=>focusHistoryTurn(item,document.createElement('div'))});
   compactCSS.textContent += `/* dashboard styles */`;
   function mountMetricsHeader(){
@@ -559,10 +564,10 @@
   let metricsSignature = '';
   function renderThreadMetrics() {
     const {key:threadId, metrics:m, items} = currentConversationData();
-    const signature = JSON.stringify([threadId, m, uiLanguage, items.length]);
+    const signature = JSON.stringify([threadId, m, uiLanguage, items.length,window.__diyPricing]);
     if (signature === metricsSignature) return;
     metricsSignature = signature;
-    dashboardView?.update(m,items,threadId);
+    dashboardView?.update(m,items,threadId,window.__diyPricing);
     const en = uiLanguage === 'en';
     const label = (zh, english) => en ? english : zh;
     const num = value => Number.isFinite(value) ? value.toLocaleString(en?'en-US':'zh-CN') : '—';

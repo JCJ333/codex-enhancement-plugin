@@ -1,4 +1,4 @@
-(function createDashboard({panel,language,jump,question}) {
+(function createDashboard({panel,language,jump,question,onCost}) {
   const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n;};
   const tr=(zh,en)=>language()==='en'?en:zh;
   const fmt=n=>Number.isFinite(n)?n.toLocaleString(language()==='en'?'en-US':'zh-CN'):'—';
@@ -7,7 +7,7 @@
   function duration(n){if(!Number.isFinite(n)||n<60000)return seconds(n);const sec=Math.round(n/1000);return Math.floor(sec/60)+' min '+sec%60+' s';}
   let detailOpen=false;
   function button(label,action,cls){const b=el('button',cls,label);b.type='button';b.onclick=action;return b;}
-  const pages=[['overview','概览','Overview'],['trend','趋势与轮次','Trends'],['timing','耗时','Timing'],['activity','执行摘要','Activity'],['history','历史用量','History']];
+  const pages=[['overview','概览','Overview'],['trend','趋势与轮次','Trends'],['timing','耗时','Timing'],['activity','执行摘要','Activity'],['history','历史用量','History'],['cost','费用','Cost']];
   const nav=el('nav','board-nav'),body=el('div','board-body'),original=el('div','board-legacy');
   for(const child of [...panel.children].slice(1))original.append(child);
   panel.append(nav,body);
@@ -32,32 +32,216 @@
     smallRow(c,tr('整轮均速','Turn average'),Number.isFinite(r?.output)&&r.ms>0?(r.output*1000/r.ms).toFixed(1)+' tok/s':'—');
     smallRow(c,tr('输出','Output'),fmt(r?.output));return c;
   }
-  const costDetails=el('details','board-tech');
-  const costTitle=el('summary'),costBody=el('div');costDetails.append(costTitle,costBody);
-  function costCard(b) {
-    const model=b.model;
-    if(!model){costDetails.hidden=true;return costDetails;}
-    costDetails.hidden=false;costTitle.textContent=tr('API 参考费用','API cost estimate');
-    if(costBody.contains(document.activeElement)&&costDetails.dataset.model===model)return costDetails;
-    costDetails.dataset.model=model;costBody.replaceChildren();
-    let rates={};try{rates=JSON.parse(localStorage.getItem('diy-dashboard-model-rates')||'{}')||{};}catch{}
-    const rate=rates[model],points=(b.points||[]).filter(p=>p.model===model);
-    if(Array.isArray(rate)&&rate.length===3){
-      let dollars=0,count=0;
-      for(const p of points){if(![p.input,p.cached,p.output].every(Number.isFinite)||p.input<p.cached)continue;
-        dollars+=((p.input-p.cached)*rate[0]+p.cached*rate[1]+p.output*rate[2])/1e6;count++;}
-      smallRow(costBody,model+' · '+count+tr(' 次请求',' requests'),count?'$'+dollars.toFixed(4):'—');
+  const rateKey='diy-dashboard-model-rates';
+  const aliasKey='diy-dashboard-model-aliases';
+  const currencyKey='diy-dashboard-currency';
+  let pricing={},bill,preferred='CNY',editing=null;
+  try{if(localStorage.getItem(currencyKey)==='USD')preferred='USD';}catch{}
+  function preferences(key){
+    try{
+      const value=JSON.parse(localStorage.getItem(key));
+      if(value && typeof value==='object' && !Array.isArray(value))return new Map(Object.entries(value));
+    }catch{}
+    return new Map();
+  }
+  function resolveRate(model,table,custom,aliases){
+    const fixed=custom.get(model);
+    if(Array.isArray(fixed) && fixed.length===3 && fixed.every(n=>Number.isFinite(n)&&n>=0)){
+      return {fixed:true,rate:{input:fixed[0],cachedInput:fixed[1],output:fixed[2]}};
     }
-    small(costBody,model+' · '+tr('按自填 API 单价估算，单位为美元 / 百万 Token','Estimate with your rates in USD per million tokens'));
-    const form=el('form','board-rates'),fields=[];
-    [tr('新增输入','Uncached input'),tr('缓存输入','Cached input'),tr('输出','Output')].forEach((name,i)=>{
-      const label=el('label','',name),input=el('input');input.type='number';input.required=true;input.min='0';input.step='any';if(rate)input.value=rate[i];label.append(input);fields.push(input);form.append(label);
-    });
-    const apply=el('button','board-link',tr('应用单价','Apply rates'));apply.type='submit';form.append(apply);
-    form.onsubmit=e=>{e.preventDefault();const values=fields.map(f=>f.valueAsNumber);if(!values.every(n=>Number.isFinite(n)&&n>=0))return;
-      try{const all=JSON.parse(localStorage.getItem('diy-dashboard-model-rates')||'{}');all[model]=values;localStorage.setItem('diy-dashboard-model-rates',JSON.stringify(all));}catch{return;}
-      document.activeElement?.blur();costCard(b);
-    };costBody.append(form);return costDetails;
+    if(!table||!model)return {};
+    const key=model.trim().toLowerCase().split('/').at(-1);
+    const target=aliases.get(model) || (Object.hasOwn(table.aliases,key)?table.aliases[key]:key);
+    return Object.hasOwn(table.models,target)?{target,rate:table.models[target]}:{};
+  }
+  function isOffPeak(time,table){
+    const local=new Date(time+8*3600000);
+    const date=local.toISOString().slice(0,10);
+    const weekday=local.getUTCDay();
+    const hour=local.getUTCHours();
+    return weekday===0 || weekday===6 || table.holidays.some(([from,to])=>from<=date&&date<=to)
+      || !table.peakHoursBeijing.some(([from,to])=>hour>=from&&hour<to);
+  }
+  function calculate(points,table,custom,aliases){
+    const result={models:new Map(),count:0,requests:points.length,input:0,read:0,output:0,saved:0,total:0};
+    for(const point of points){
+      const model=typeof point.model==='string'?point.model:'';
+      if(!result.models.has(model)){
+        result.models.set(model,{...resolveRate(model,table,custom,aliases),count:0,requests:0,total:0,tiers:new Map()});
+      }
+      const line=result.models.get(model);
+      line.requests++;
+      const {input,cached,output,time}=point;
+      if(!line.rate || ![input,cached,output].every(n=>Number.isSafeInteger(n)&&n>=0) || cached>input)continue;
+      const long=line.rate.longContext && input>line.rate.longContext.threshold;
+      const tier=long?line.rate.longContext:line.rate;
+      if(tier.offPeak && (!Number.isFinite(time)||Math.abs(time)>8e15))continue;
+      const off=tier.offPeak && isOffPeak(time,table);
+      const rate=off?tier.offPeak:tier;
+      const tierId=[long?'long':'',tier.offPeak?(off?'off':'peak'):''].filter(Boolean).join('+')||'base';
+      line.tiers.set(tierId,(line.tiers.get(tierId)||0)+1);
+      const fresh=(input-cached)*rate.input/1e6;
+      const read=cached*rate.cachedInput/1e6;
+      const generated=output*rate.output/1e6;
+      result.input+=fresh;
+      result.read+=read;
+      result.output+=generated;
+      result.saved+=cached*(rate.input-rate.cachedInput)/1e6;
+      line.total+=fresh+read+generated;
+      line.count++;
+      result.count++;
+    }
+    result.total=result.input+result.read+result.output;
+    return result;
+  }
+  function money(usd,compact=false){
+    const yuan=preferred==='CNY' && pricing.table;
+    const value=yuan?usd*pricing.table.usdToCny:usd;
+    const digits=value!==0 && Math.abs(value)<0.01?6:2;
+    const options={minimumFractionDigits:2,maximumFractionDigits:digits};
+    if(compact && value>=10000)options.notation='compact';
+    return (yuan?'￥':'$')+value.toLocaleString('en-US',options);
+  }
+  function updateBill(){
+    bill=calculate(metric.board?.points||[],pricing.table,preferences(rateKey),preferences(aliasKey));
+    const partial=bill.count<bill.requests;
+    const value=bill.count?(partial?'≥':'')+money(bill.total,true):'—';
+    const label=tr('会话参考费用 ','Session estimate ')+value+' · '+bill.count+'/'+bill.requests;
+    onCost?.(value.replace(/[￥$]/,''),label);
+    const coin=document.querySelector('#diy-thread-metrics .meter-cost');
+    if(coin)coin.dataset.currency=preferred==='CNY' && pricing.table?'CNY':'USD';
+  }
+  function costSettings(models){
+    const panel=el('details','board-tech board-cost-settings');
+    panel.append(el('summary','',tr('单价与模型映射','Rates and model mapping')));
+    const modelSelect=el('select','board-turn-select');
+    modelSelect.setAttribute('aria-label',tr('会话模型','Session model'));
+    for(const model of models)modelSelect.add(new Option(model,model));
+    if(models.includes(editing))modelSelect.value=editing;
+    const editor=el('div');
+    function edit(){
+      const model=modelSelect.value;
+      editing=model;
+      editor.replaceChildren();
+      const custom=preferences(rateKey),aliases=preferences(aliasKey);
+      const line=resolveRate(model,pricing.table,custom,aliases);
+      const mapped=el('select','board-turn-select');
+      mapped.setAttribute('aria-label',tr('参考模型','Pricing model'));
+      mapped.add(new Option(tr('自动匹配','Automatic'),''));
+      for(const key of Object.keys(pricing.table?.models||{}))mapped.add(new Option(key,key));
+      mapped.value=aliases.get(model)||'';
+      const note=el('small','board-note');
+      function save(key,value){
+        const current=preferences(key);
+        if(value==null)current.delete(model);
+        else current.set(model,value);
+        try{localStorage.setItem(key,JSON.stringify(Object.fromEntries(current)));}
+        catch{note.textContent=tr('保存失败','Could not save');return;}
+        updateBill();
+        draw();
+        body.querySelector('.board-cost-settings').open=true;
+      }
+      mapped.onchange=()=>save(aliasKey,mapped.value||null);
+      small(editor,tr('参考模型','Pricing model'));
+      editor.append(mapped);
+      small(editor,tr('固定单价优先 · 美元 / 百万 Token','Fixed rates override tiers · USD per million tokens'));
+      const form=el('form','board-rates'),fields=[];
+      for(const [key,zh,en] of [['input','新增输入','Uncached'],['cachedInput','缓存读取','Cached'],['output','输出','Output']]){
+        const label=el('label','',tr(zh,en)),input=el('input');
+        input.type='number';input.min='0';input.step='any';input.required=true;
+        input.placeholder=String(line.rate?.[key]??'—');
+        if(line.fixed)input.value=String(line.rate[key]);
+        label.append(input);fields.push(input);form.append(label);
+      }
+      const apply=el('button','board-link',tr('保存','Save'));
+      apply.type='submit';
+      form.append(apply);
+      form.onsubmit=event=>{event.preventDefault();save(rateKey,fields.map(f=>f.valueAsNumber));};
+      editor.append(form,note);
+      if(line.fixed)editor.append(button(tr('恢复自动计价','Remove fixed rate'),()=>save(rateKey,null),'board-link'));
+    }
+    modelSelect.onchange=edit;
+    panel.append(modelSelect,editor);
+    edit();
+    return panel;
+  }
+  function costPage(){
+    const {table,status}=pricing;
+    const section=block(tr('会话参考费用','Session estimate'));
+    section.classList.add('board-cost');
+    if(table){
+      strip(section,[['￥ CNY','CNY'],['$ USD','USD']].map(([text,code])=>[text,preferred===code,()=>{
+        preferred=code;
+        try{localStorage.setItem(currencyKey,preferred);}catch{}
+        updateBill();draw();
+      }]));
+    }
+    section.append(el('strong','board-big',bill.count?money(bill.total):'—'));
+    small(section,bill.requests?tr('已计价 ','Priced ')+bill.count+' / '+bill.requests+tr(' 次请求',' requests'):
+      tr('暂无逐请求用量','Per-request usage unavailable'));
+    if(bill.count){
+      const bar=el('div','board-cost-bar');
+      section.append(bar);
+      for(const [key,zh,en,color] of [['input','新增输入','Uncached','var(--meter-accent)'],['read','缓存读取','Cache reads','var(--board-cache)'],['output','模型输出','Output','var(--board-output)']]){
+        const piece=el('i');
+        piece.style.width=(bill.total?100*bill[key]/bill.total:0)+'%';
+        piece.style.background=color;
+        bar.append(piece);
+        const label=el('span','',tr(zh,en)),dot=el('i');
+        dot.style.background=color;label.prepend(dot);
+        const r=el('div','board-pair');
+        r.append(label,el('b','',money(bill[key])));section.append(r);
+      }
+      smallRow(section,tr('缓存节省','Cache savings'),money(bill.saved));
+    }
+    if(bill.count<bill.requests)small(section,tr('小计仅含有单价和完整用量的请求','Subtotal covers priced requests with complete usage'));
+    body.append(section);
+    const tierNames={base:tr('标准','Standard'),long:tr('长上下文','Long context'),peak:tr('高峰','Peak'),off:tr('闲时','Off-peak')};
+    if(bill.models.size){
+      const list=block(tr('模型明细','By model'));
+      for(const [model,line] of [...bill.models].sort((a,b)=>b[1].total-a[1].total)){
+        const details=el('details','board-cost-line');
+        const head=el('summary');
+        head.append(el('span','',model||tr('模型未知','Unknown model')),el('b','',line.count?money(line.total):'—'));
+        details.append(head);
+        if(line.rate){
+          const rate=line.rate;
+          const rates=r=>[r.input,r.cachedInput,r.output].join(' / ');
+          small(details,line.fixed?tr('自定义固定单价','Fixed price'):line.target);
+          small(details,tr('美元 / 百万 Token · 新增输入 / 缓存 / 输出','USD per million · Input / Cache / Output'));
+          function showTier(prefix,r){
+            smallRow(details,prefix+(r.offPeak?tierNames.peak:tierNames.base),rates(r));
+            if(r.offPeak)smallRow(details,prefix+tierNames.off,rates(r.offPeak));
+          }
+          showTier('',rate);
+          if(rate.longContext)showTier('> '+fmt(rate.longContext.threshold)+' · ',rate.longContext);
+          if(rate.offPeak||rate.longContext?.offPeak){
+            small(details,tr('北京时间工作日高峰 ','Weekday peak (UTC+8) ')+table.peakHoursBeijing.map(([a,b])=>a+':00–'+b+':00').join(' · '));
+          }
+        }else small(details,tr('缺少匹配单价','No matching rates'));
+        const tags=[line.count+'/'+line.requests+tr(' 次',' requests')];
+        if(line.fixed)tags.push(tr('自定义','Custom'));
+        else for(const [tier,count] of line.tiers)tags.push(tier.split('+').map(k=>tierNames[k]).join(' ')+' ×'+count);
+        list.append(details);
+        small(list,tags.join(' · '));
+      }
+      body.append(list);
+    }
+    const models=[...new Set([metric.board?.model,...bill.models.keys()].filter(Boolean))];
+    if(models.length)body.append(costSettings(models));
+    const footer=el('div','board-cost-sync');
+    const statusText=status==='checking'?tr('检查中…','Checking…'):status==='offline'?tr('同步失败，使用本地表','Offline · local rates'):tr('参考价','Reference');
+    const info=el('div');
+    small(info,statusText+' · '+(table?.asOf||'—'));
+    if(table)small(info,'$1 = ￥'+table.usdToCny+' · '+table.fxDate);
+    const refresh=button(tr('刷新价格','Refresh'),()=>{
+      window.__diyRefreshPrices=true;
+      refresh.disabled=true;
+      refresh.textContent=tr('检查中…','Checking…');
+    },'board-link');
+    refresh.disabled=status==='checking';
+    footer.append(info,refresh);
+    body.append(footer);
   }
   let completedTurns=new Map();
   function indexCompleted(board) {
@@ -340,7 +524,7 @@
     detailTitle.textContent=tr('完整 Token 明细','Full token details');
     body.append(grid);
     composition(b.context);
-    body.append(details,costCard(b));
+    body.append(details);
   }
   function cacheShare(point){
     if(!(point?.input>0) || !Number.isFinite(point.cached) || point.cached<0 || point.cached>point.input)return null;
@@ -522,22 +706,29 @@
     const prev=panel.scrollTop;
     const focused=document.activeElement;const focusPage=focused?.dataset.page;
     drawNav();body.replaceChildren();const b=metric.board||{};
-    if(tab==='overview')overview(b);else if(tab==='trend')trend(b);else if(tab==='activity')activity(b);else if(tab==='timing')timing(b);else ledger(metric);
+    if(tab==='overview')overview(b);
+    else if(tab==='trend')trend(b);
+    else if(tab==='activity')activity(b);
+    else if(tab==='timing')timing(b);
+    else if(tab==='cost')costPage();
+    else ledger(metric);
     panel.dataset.dashboardPage=tab;panel.scrollTop=prev;
     if(focusPage)nav.querySelector('[data-page="'+tab+'"]')?.focus({preventScroll:true});
   }
   panel.addEventListener('toggle',()=>{if(panel.matches(':popover-open'))draw();});
-  return {syncFooters,open(page){tab=page;draw();panel.scrollTop=0;},update(m,items,id){
+  return {syncFooters,open(page){tab=page;draw();panel.scrollTop=0;},update(m,items,id,prices={}){
     rememberLedger(m?.ledger);
-    const next=JSON.stringify([m,id,language(),items.length]);
+    const next=JSON.stringify([m,id,language(),items.length,prices]);
     if(next===sig)return;
     sig=next;
     if(thread!==id){
       thread=id;selection=null;expanded=false;detailOpen=false;filter='all';
-      drill=null;timingId=null;ranking='tool';grouping='kind';
+      drill=null;timingId=null;ranking='tool';grouping='kind';editing=null;
     }
     metric=m||{};history=items;indexCompleted(metric.board);
-    if(tab==='overview'&&costBody.contains(document.activeElement)&&costDetails.dataset.model===metric.board?.model)return;
+    pricing=prices||{};
+    updateBill();
+    if(tab==='cost' && body.querySelector('.board-cost-settings')?.contains(document.activeElement) && metric.board?.points?.some(p=>p.model===editing))return;
     if(panel.matches(':popover-open')||lang!==language()){lang=language();draw();}
   }};
 })
