@@ -63,7 +63,7 @@
       || !table.peakHoursBeijing.some(([from,to])=>hour>=from&&hour<to);
   }
   function calculate(points,table,custom,aliases){
-    const result={models:new Map(),count:0,requests:points.length,input:0,read:0,output:0,saved:0,total:0};
+    const result={models:new Map(),turns:new Map(),count:0,requests:points.length,input:0,read:0,output:0,saved:0,total:0};
     for(const point of points){
       const model=typeof point.model==='string'?point.model:'';
       if(!result.models.has(model)){
@@ -87,7 +87,14 @@
       result.read+=read;
       result.output+=generated;
       result.saved+=cached*(rate.input-rate.cachedInput)/1e6;
-      line.total+=fresh+read+generated;
+      const amount=fresh+read+generated;
+      line.total+=amount;
+      if(point.turn){
+        const turn=result.turns.get(point.turn)||{count:0,total:0};
+        turn.total+=amount;
+        turn.count++;
+        result.turns.set(point.turn,turn);
+      }
       line.count++;
       result.count++;
     }
@@ -102,6 +109,7 @@
     if(compact && value>=10000)options.notation='compact';
     return (yuan?'￥':'$')+value.toLocaleString('en-US',options);
   }
+  let footerSurface=null;
   function updateBill(){
     bill=calculate(metric.board?.points||[],pricing.table,preferences(rateKey),preferences(aliasKey));
     const partial=bill.count<bill.requests;
@@ -110,6 +118,7 @@
     onCost?.(value.replace(/[￥$]/,''),label);
     const coin=document.querySelector('#diy-thread-metrics .meter-cost');
     if(coin)coin.dataset.currency=preferred==='CNY' && pricing.table?'CNY':'USD';
+    if(footerSurface?.isConnected)syncFooters(footerSurface,thread);
   }
   function costSettings(models){
     const panel=el('details','board-tech board-cost-settings');
@@ -255,6 +264,7 @@
   }
   function syncFooters(surface,id){
     if(!surface||!id||id!==thread)return;
+    footerSurface=surface;
     for(const final of surface.querySelectorAll('[data-local-conversation-final-assistant="true"]')){
       const key=final.closest('[data-content-search-turn-key]')?.getAttribute('data-content-search-turn-key');
       const t=completedTurns.get(key);let box=final.nextElementSibling;
@@ -264,8 +274,15 @@
       box.dataset.turn=key;
       const input=t.samples?t.inputs:null,out=t.output??(t.samples?t.outputs:null);
       const hit=input>0&&Number.isFinite(t.cached)?(100*t.cached/input).toFixed(1)+'%':'—';
-      const line=[tr('输入 ','In ')+short(input),tr('输出 ','Out ')+short(out),tr('缓存 ','Cache ')+hit,tr('耗时 ','Elapsed ')+duration(t.ms)].join(' · ');
-      const detail=[t.model,tr('首个 Token ','First token ')+duration(t.first),tr('整轮均速 ','Turn average ')+(t.ms>0&&Number.isFinite(out)?(1000*out/t.ms).toFixed(1)+' tok/s':'—'),tr('请求 ','Requests ')+fmt(t.requests)].filter(Boolean).join(' · ');
+      const priced=bill.turns.get(key);
+      const cost=priced?(priced.count<t.samples?'≥':'')+money(priced.total):'—';
+      const line=[tr('输入 ','In ')+short(input),tr('输出 ','Out ')+short(out),tr('缓存 ','Cache ')+hit,
+        tr('耗时 ','Elapsed ')+duration(t.ms),tr('费用 ','Cost ')+cost].join(' · ');
+      const coverage=t.samples && priced?.count!==t.samples
+        ? tr('已计价 ','Priced ')+(priced?.count||0)+'/'+t.samples : '';
+      const detail=[t.model,tr('首个 Token ','First token ')+duration(t.first),
+        tr('整轮均速 ','Turn average ')+(t.ms>0&&Number.isFinite(out)?(1000*out/t.ms).toFixed(1)+' tok/s':'—'),
+        tr('请求 ','Requests ')+fmt(t.requests),coverage].filter(Boolean).join(' · ');
       if(box.firstChild.textContent!==line)box.firstChild.textContent=line;
       if(box.lastChild.textContent!==detail)box.lastChild.textContent=detail;
     }
@@ -722,6 +739,7 @@
     if(next===sig)return;
     sig=next;
     if(thread!==id){
+      footerSurface=null;
       thread=id;selection=null;expanded=false;detailOpen=false;filter='all';
       drill=null;timingId=null;ranking='tool';grouping='kind';editing=null;
     }
