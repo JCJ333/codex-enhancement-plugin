@@ -111,8 +111,8 @@
   }
   let footerSurface=null;
   function updateBill(){
-    bill=calculate(metric.board?.points||[],pricing.table,preferences(rateKey),preferences(aliasKey));
-    const partial=bill.count<bill.requests;
+    bill=calculate((metric.board?.points||[]).filter(point=>point.priceable!==false),pricing.table,preferences(rateKey),preferences(aliasKey));
+    const partial=metric.remoteUsagePartial||bill.count<bill.requests;
     const value=bill.count?(partial?'≥':'')+money(bill.total,true):'—';
     const label=tr('会话参考费用 ','Session estimate ')+value+' · '+bill.count+'/'+bill.requests;
     onCost?.(value.replace(/[￥$]/,''),label);
@@ -185,7 +185,8 @@
         updateBill();draw();
       }]));
     }
-    section.append(el('strong','board-big',bill.count?money(bill.total):'—'));
+    const subtotal=metric.remoteUsagePartial||bill.count<bill.requests;
+    section.append(el('strong','board-big',bill.count?(subtotal?'≥':'')+money(bill.total):'—'));
     small(section,bill.requests?tr('已计价 ','Priced ')+bill.count+' / '+bill.requests+tr(' 次请求',' requests'):
       tr('暂无逐请求用量','Per-request usage unavailable'));
     if(bill.count){
@@ -411,14 +412,15 @@
       name:item.name||item.kind||tr('事件','Event'),kind:item.kind,
       phase:item.phase||'tool',phaseLabel:item.phaseLabel||tr('工具','Tool')
     })).filter(item=>item.end>item.start);
-    const boundaries=new Set([0,durationMs]);
+    const first=Number.isFinite(t.first)?Math.min(durationMs,Math.max(0,t.first)):0;
+    const waitLabel=metric.remote?tr('未归因耗时','Unattributed time'):tr('服务器等待','Server wait');
+    const boundaries=new Set([0,first,durationMs]);
     for(const item of intervals){boundaries.add(item.start);boundaries.add(item.end);}
     const cuts=[...boundaries].sort((a,b)=>a-b);
     const segments=[];
     for(let i=0;i<cuts.length-1;i++){
       const start=cuts[i],end=cuts[i+1];
       const active=intervals.filter(item=>item.start<end&&item.end>start);
-      const first=Number.isFinite(t.first)?Math.min(durationMs,Math.max(0,t.first)):0;
       let label,color,kind;
       const compaction=active.filter(item=>item.phase==='compaction');
       const tools=active.filter(item=>item.phase.startsWith('tool'));
@@ -432,10 +434,10 @@
         label=tr('模型推理','Model reasoning');color='var(--timeline-reasoning)';kind='reasoning';
       }else if(response.length){
         label=tr('模型回复','Model response');color='var(--timeline-response)';kind='response';
-      }else if(start===0 && end<=first){
+      }else if(end<=first){
         label=tr('首字等待','First token');color='var(--timeline-first)';kind='first';
       }else{
-        label=tr('服务器等待','Server wait');color='var(--timeline-server)';kind='server';
+        label=waitLabel;color='var(--timeline-server)';kind='server';
       }
       segments.push({start,end,label,color,kind});
     }
@@ -449,7 +451,7 @@
     }
     section.append(stack);
     const totals=new Map(),kindLabels={
-      first:tr('首字等待','First token'),server:tr('服务器等待','Server wait'),tool:tr('工具执行','Tool execution'),
+      first:tr('首字等待','First token'),server:waitLabel,tool:tr('工具执行','Tool execution'),
       reasoning:tr('模型推理','Model reasoning'),response:tr('模型回复','Model response'),compaction:tr('上下文压缩','Context compaction')
     };
     for(const item of segments){
@@ -469,7 +471,7 @@
       ['response',tr('模型回复','Model response'),'var(--timeline-response)',intervals.filter(item=>item.phase==='response')],
       ['tool',tr('工具执行','Tool execution'),'var(--timeline-tool)',intervals.filter(item=>item.phase.startsWith('tool'))],
       ['compaction',tr('上下文压缩','Context compaction'),'var(--timeline-compaction)',intervals.filter(item=>item.phase==='compaction')],
-      ['server',tr('服务器等待','Server wait'),'var(--timeline-server)',segments.filter(item=>item.kind==='server')]
+      ['server',waitLabel,'var(--timeline-server)',segments.filter(item=>item.kind==='server')]
     ];
     for(const [kind,label,color,items] of phaseGroups){
       if(!items.length)continue;

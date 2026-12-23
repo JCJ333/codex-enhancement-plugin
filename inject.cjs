@@ -8,6 +8,7 @@ const { DatabaseSync } = require('node:sqlite');
 const os = require('node:os');
 const dashboard = require(path.join(__dirname,'dashboard-data.cjs'));
 const pricing = require('./pricing.cjs').createPricing(__dirname);
+const packageVersion = require(path.join(__dirname,'package.json')).version;
 const {execFile} = require('node:child_process');
 const openingPath = path.join(__dirname, 'opening.json');
 const videoDir = path.join(__dirname, 'videos');
@@ -86,6 +87,7 @@ function notifyReady() {
 }
 
 const activeHistoryByTarget=new Map();
+const remoteUsageByTarget=new Map();
 const conversationHistoryCache=new Map();
 const USER_THREAD_FILTER="agent_role IS NULL AND (thread_source = 'user' OR (thread_source IS NULL AND COALESCE(source,'') NOT LIKE '%\"subagent\"%'))";
 function collectThreadMetrics(metrics, entry) {
@@ -292,11 +294,21 @@ function timeSnapshot(historyThreadId) {
 }
 const logPath = path.join(__dirname, 'probe.log');
 const log = message => fs.appendFileSync(logPath, `${new Date().toISOString()} ${message}\n`);
+const updater = require('./updater.cjs').createUpdater({
+  currentVersion: packageVersion,
+  installDir: __dirname,
+  log
+});
 let stopping = false;
-process.on('SIGINT', () => { stopping = true; });
-process.on('SIGTERM', () => { stopping = true; });
+let remoteDiagnosticLogKey = '';
+process.on('SIGINT', () => { stopping = true; updater.stop(); });
+process.on('SIGTERM', () => { stopping = true; updater.stop(); });
 async function evaluate(url,targetId) {
-  const source = fs.readFileSync(path.join(__dirname, 'sidebar-toggle.js'), 'utf8').replace('/* embedded dashboard */ null',()=>fs.readFileSync(path.join(__dirname,'dashboard-ui.js'),'utf8').trim()).replace('/* dashboard styles */',()=>fs.readFileSync(path.join(__dirname,'dashboard.css'),'utf8'));
+  const rawSource = fs.readFileSync(path.join(__dirname, 'sidebar-toggle.js'), 'utf8');
+  const build = crypto.createHash('sha256').update(rawSource).digest('hex');
+  const source = rawSource.replace('/* embedded build */ \'\'',JSON.stringify(build))
+    .replace('/* remote rollout limit */ 16777216', String(dashboard.MAX_REMOTE_ROLLOUT_BYTES))
+    .replace('/* embedded dashboard */ null',()=>fs.readFileSync(path.join(__dirname,'dashboard-ui.js'),'utf8').trim()).replace('/* dashboard styles */',()=>fs.readFileSync(path.join(__dirname,'dashboard.css'),'utf8'));
   const historyThreadId = activeHistoryByTarget.get(targetId) || null;
   const snapshot = timeSnapshot(historyThreadId);
   const times = JSON.stringify(snapshot.times);
@@ -310,7 +322,7 @@ async function evaluate(url,targetId) {
     const ws = new WebSocket(url);
     const timer = setTimeout(() => { ws.close(); reject(new Error('CDP timeout')); }, 5000);
     const done = (error, value) => { clearTimeout(timer); ws.close(); error ? reject(error) : resolve(value); };
-    ws.addEventListener('open', () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: `(() => { if (!document.body || !window.electronBridge) return 'not-ready'; window.__diyPricing=JSON.parse(${JSON.stringify(JSON.stringify(pricing.snapshot()))});window.__diyOpeningInfo=${JSON.stringify(openingInfo())};window.__diyRefreshOpening?.(); window.__diyThreadMetrics=${JSON.stringify(snapshot.metrics || null)};window.__diySidebarSnapshotReady=${JSON.stringify(snapshot.ready)};window.__diySidebarProjects=${JSON.stringify(snapshot.projects)}; if(window.__diySidebarRecentRevision!==${JSON.stringify(recentRevision)}){window.__diySidebarTimes=${times};window.__diySidebarRecent=${recent};window.__diySidebarRecentRevision=${JSON.stringify(recentRevision)};} window.__diySidebarRecentProjects=${recentProjects}; window.__diyInputHistoryThreadId=${JSON.stringify(historyThreadId)}; window.__diyInputHistory=${inputHistory}; ${source}\n window.__sidebarToggleProbe?.refreshUI?.(); window.__sidebarToggleProbe?.apply?.(); const activeThreadId=window.__sidebarToggleProbe?.getActiveThreadId?.()||document.querySelector('[data-app-action-sidebar-thread-active="true"]')?.getAttribute('data-app-action-sidebar-thread-id')?.replace(/^local:/,'')||decodeURIComponent(location.pathname.match(/^\\/local\\/([^/?#]+)/)?.[1]||'');const refreshPrices=window.__diyRefreshPrices===true;window.__diyRefreshPrices=false;const openingRequest=window.__diyOpeningRequest; window.__diyOpeningRequest=null; const workspaceReady=document.visibilityState==='visible' && !!document.querySelector('main,[data-app-shell-header-toolbar],#app-shell-sidebar') && !!window.__sidebarToggleProbe?.version;return {activeThreadId,workspaceReady,refreshPrices,openingRequest,status:window.__sidebarToggleProbe?.disposed ? 'disposed' : 'loaded'}; })()`, returnByValue: true } })));
+    ws.addEventListener('open', () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression: `(() => { if (!document.body || !window.electronBridge) return 'not-ready'; window.__diyPricing=JSON.parse(${JSON.stringify(JSON.stringify(pricing.snapshot()))});window.__diyOpeningInfo=${JSON.stringify(openingInfo())};window.__diyRefreshOpening?.(); window.__diyUpdateInfo=${JSON.stringify(updater.snapshot())};window.__sidebarToggleProbe?.refreshUpdateBadge?.(); window.__diyThreadMetrics=${JSON.stringify(snapshot.metrics || null)};window.__diyRemoteRolloutStats=${JSON.stringify(remoteUsageByTarget.get(targetId)||null)};window.__diySidebarSnapshotReady=${JSON.stringify(snapshot.ready)};window.__diySidebarProjects=${JSON.stringify(snapshot.projects)}; if(window.__diySidebarRecentRevision!==${JSON.stringify(recentRevision)}){window.__diySidebarTimes=${times};window.__diySidebarRecent=${recent};window.__diySidebarRecentRevision=${JSON.stringify(recentRevision)};} window.__diySidebarRecentProjects=${recentProjects}; window.__diyInputHistoryThreadId=${JSON.stringify(historyThreadId)}; window.__diyInputHistory=${inputHistory}; ${source}\n window.__sidebarToggleProbe?.refreshUI?.(); window.__sidebarToggleProbe?.apply?.(); window.__sidebarToggleProbe?.refreshUpdateBadge?.(); const activeThreadId=window.__sidebarToggleProbe?.getActiveThreadId?.()||document.querySelector('[data-app-action-sidebar-thread-active="true"]')?.getAttribute('data-app-action-sidebar-thread-id')?.replace(/^local:/,'')||decodeURIComponent(location.pathname.match(/^\\/local\\/([^/?#]+)/)?.[1]||'');const refreshPrices=window.__diyRefreshPrices===true;window.__diyRefreshPrices=false;const openingRequest=window.__diyOpeningRequest; window.__diyOpeningRequest=null; const updateRequest=window.__diyUpdateRequest; window.__diyUpdateRequest=null; const workspaceReady=document.visibilityState==='visible' && !!document.querySelector('main,[data-app-shell-header-toolbar],#app-shell-sidebar') && !!window.__sidebarToggleProbe?.version;const remoteRollout=window.__sidebarToggleProbe?.takeRemoteRollout?.();return {activeThreadId,workspaceReady,refreshPrices,openingRequest,updateRequest,remoteRollout,status:window.__sidebarToggleProbe?.disposed ? 'disposed' : 'loaded',remoteDiagnostics:window.__diyRemoteDiagnostics?.slice(-3)||[]}; })()`, returnByValue: true } })));
     ws.addEventListener('error', () => done(new Error('CDP connection failed')));
     ws.addEventListener('message', event => {
       const result = JSON.parse(event.data);
@@ -324,7 +336,22 @@ async function evaluate(url,targetId) {
           pricing.start();
         }
         if (value.refreshPrices === true) void pricing.refresh();
+        if (Array.isArray(value.remoteDiagnostics)) {
+          const diagnosticKey=JSON.stringify(value.remoteDiagnostics);
+          if (diagnosticKey!==remoteDiagnosticLogKey) {
+            remoteDiagnosticLogKey=diagnosticKey;
+            for (const entry of value.remoteDiagnostics) log('Remote '+JSON.stringify(entry));
+          }
+        }
+        if (value.remoteRollout) {
+          const {key,threadId,revision,encoded} = value.remoteRollout;
+          if (typeof key==='string' && typeof threadId==='string' && typeof revision==='string') {
+            const metrics = dashboard.readRemoteRolloutUsage(threadId,encoded);
+            remoteUsageByTarget.set(targetId,{key,revision,metrics});
+          }
+        }
         handleOpening(value.openingRequest);
+        if (value.updateRequest) void updater.handleRequest(value.updateRequest);
         done(null,value.status);
       } else done(null,value);
     });
@@ -332,6 +359,7 @@ async function evaluate(url,targetId) {
 }
 (async () => {
   log('Watcher started');
+  updater.start();
   let misses = 0;
   let lastFailureLog = 0;
   let lastTargetLog = 0;
@@ -347,6 +375,8 @@ async function evaluate(url,targetId) {
         lastTargetLog = Date.now();
         log('Debugger connected but no Codex app page is ready; waiting for reload');
       }
+      const activeTargets = new Set(appTargets.map(target=>target.id));
+      for (const id of remoteUsageByTarget.keys()) if (!activeTargets.has(id)) remoteUsageByTarget.delete(id);
       for (const target of appTargets) {
         try {
         if (target.type !== 'page' || !target.url?.startsWith('app://-/') || !target.webSocketDebuggerUrl) continue;
@@ -370,7 +400,5 @@ async function evaluate(url,targetId) {
     await new Promise(resolve => setTimeout(resolve, 2000));
   }
   log('Watcher stopped');
+  updater.stop();
 })().catch(() => { log('Watcher failed'); process.exitCode = 1; });
-
-
-

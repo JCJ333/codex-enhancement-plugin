@@ -1,6 +1,7 @@
 'use strict';
 const port = Number(process.argv[2]);
 const expected = process.argv[3];
+const expectedBuild = process.argv[4]?.toLowerCase();
 
 async function inspect(target) {
   const address = new URL(target.webSocketDebuggerUrl);
@@ -18,7 +19,7 @@ async function inspect(target) {
     }
     socket.addEventListener('open', () => socket.send(JSON.stringify({
       id: 1, method: 'Runtime.evaluate',
-      params: { expression: '({version:window.__sidebarToggleProbe?.version||"",disposed:!!window.__sidebarToggleProbe?.disposed,runtimeConnected:!!window.__sidebarToggleProbe?.runtimeConnected})', returnByValue: true }
+      params: { expression: '({version:window.__sidebarToggleProbe?.version||"",build:window.__sidebarToggleProbe?.build||"",disposed:!!window.__sidebarToggleProbe?.disposed,runtimeConnected:!!window.__sidebarToggleProbe?.runtimeConnected})', returnByValue: true }
     })));
     socket.addEventListener('message', event => {
       try {
@@ -42,7 +43,7 @@ async function main() {
   for (const target of targets) {
     try {
       const probe = await inspect(target);
-      if (probe?.version !== expected || probe.disposed) continue;
+      if (probe?.version !== expected || probe.disposed || (expectedBuild && probe.build !== expectedBuild)) continue;
       console.log(`LIVE_OK version=${probe.version} runtime=${probe.runtimeConnected?'connected':'pending'}`);
       return;
     } catch {} // A closing/obsolete window must not hide another current window.

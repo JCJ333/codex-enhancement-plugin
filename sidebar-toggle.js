@@ -1,7 +1,9 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='1.06', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='1.08', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const BUILD = /* embedded build */ '';
+  const REMOTE_ROLLOUT_LIMIT = /* remote rollout limit */ 16777216;
   const metricsPositionKey = 'diy-thread-metrics-position';
   const metricsPositions = [['right','右上角'], ['left','左上角'], ['hidden','隐藏']];
   let metricsPosition = 'right';
@@ -9,7 +11,7 @@
     const saved = localStorage.getItem(metricsPositionKey);
     if (metricsPositions.some(([value]) => value === saved)) metricsPosition = saved;
   } catch {}
-  if(window[KEY]?.version===VERSION)return;
+  if(window[KEY]?.version===VERSION && window[KEY]?.build===BUILD && !window[KEY]?.disposed)return;
   const previousEnabled=window[KEY]?.enabled;
   const previousActiveId=window[KEY]?.getActiveThreadId?.()||null;
   const previousRunningIds=window[KEY]?.getObservedRunningIds?.()||window[KEY]?.getQuickbarState?.().visible.filter(item=>['active','loading','running'].includes(item.state)).map(item=>item.id)||[];
@@ -20,7 +22,7 @@
   try{quickBarEnabled=localStorage.getItem('diy-quickbar-enabled')!=='off';rightPanelEnabled=localStorage.getItem('diy-rightpanel-enabled')!=='off';allowDismissedReturn=localStorage.getItem('diy-dismissed-recent-return-on-update')!=='off';capacityRetryEnabled=localStorage.getItem('diy-capacity-auto-retry')!=='off';historyCollapsed=localStorage.getItem('diy-history-panel-collapsed')==='on';if(!localStorage.getItem('diy-input-history-right-panel-migrated')){rightPanelEnabled=true;localStorage.setItem('diy-rightpanel-enabled','on');localStorage.setItem('diy-input-history-right-panel-migrated','1');}}catch{}
   let uiLanguagePreference='auto';try{const saved=localStorage.getItem(UI_LANGUAGE_KEY);if(['auto','zh','en'].includes(saved))uiLanguagePreference=saved;}catch{}
   function detectUiLanguage(){if(uiLanguagePreference==='zh'||uiLanguagePreference==='en')return uiLanguagePreference;const nativeLabels=[...document.querySelectorAll('#app-shell-sidebar [data-app-action-sidebar-section-toggle]')].map(el=>(el.textContent||'').trim());if(nativeLabels.some(label=>label==='置顶'))return'zh';if(nativeLabels.some(label=>/^Pinned$/i.test(label)))return'en';const locale=(document.documentElement.lang||navigator.language||navigator.userLanguage||'zh-CN').toLowerCase();return locale.startsWith('zh')?'zh':'en';}
-  let uiLanguage=detectUiLanguage(),settingsFormRefresh=null;
+  let uiLanguage=detectUiLanguage(),settingsFormRefresh=null,settingsVersionBadge=null;
   const englishText={
     '开屏动画设置':'Startup animation settings','启动动画':'Enable animation',
     '选择视频':'Select video','播放策略':'Playback','加载完成后淡出':'Fade when ready','播放完毕后淡出':'Fade at end',
@@ -323,10 +325,55 @@
     window.__diyRefreshOpening = refresh;
     return section;
   }
+  function refreshUpdateBadge() {
+    const badge = settingsVersionBadge;
+    if (!badge || !badge.isConnected) return;
+    const info = window.__diyUpdateInfo || {currentVersion:VERSION,status:'idle',available:false};
+    const current = info.currentVersion || VERSION;
+    const latest = info.latestVersion || '';
+    const busy = ['checking','downloading','extracting','installing','restarting'].includes(info.status);
+    const available = !!info.available || info.status === 'available';
+    const en = uiLanguage === 'en';
+    let title;
+    if (busy) {
+      const labels = {
+        checking:en ? 'Checking for updates' : '正在检查更新',
+        downloading:en ? 'Downloading update' : '正在下载更新',
+        extracting:en ? 'Extracting update' : '正在解压更新',
+        installing:en ? 'Installing update and restarting the plugin' : '正在安装并重启插件',
+        restarting:en ? 'Restarting the plugin' : '正在重启插件'
+      };
+      title = labels[info.status];
+    } else if (available) {
+      title = en ? `v${latest} is available. Click to update automatically.` : `发现 v${latest}，点击自动更新`;
+    } else if (info.status === 'error') {
+      title = en ? 'Update check failed. Click to retry.' : '检查更新失败，点击重试';
+    } else {
+      title = en ? `Current version v${current}. Click to check for updates.` : `当前版本 v${current}，点击检查更新`;
+    }
+    badge.textContent = 'v' + current;
+    badge.classList.toggle('has-update', available && !busy);
+    badge.classList.toggle('is-busy', busy);
+    badge.disabled = busy;
+    badge.title = title;
+    badge.setAttribute('aria-label', title);
+    badge.dataset.updateStatus = info.status || 'idle';
+  }
+  function requestUpdateCheck() {
+    const info = window.__diyUpdateInfo || {status:'idle',available:false};
+    if (['checking','downloading','extracting','installing','restarting'].includes(info.status)) return;
+    const action = info.available ? 'install' : 'check';
+    window.__diyUpdateRequest = {action, version:info.latestVersion || null};
+    window.__diyUpdateInfo = {...info, status:action === 'install' ? 'downloading' : 'checking'};
+    refreshUpdateBadge();
+  }
   settingsButton.onclick=()=>{
-    const existing=document.getElementById('diy-enhancement-settings');if(existing){existing.remove();settingsFormRefresh=null;return;}
+    const existing=document.getElementById('diy-enhancement-settings');if(existing){existing.remove();settingsFormRefresh=null;settingsVersionBadge=null;return;}
     const form=document.createElement('section');form.setAttribute('role','dialog');form.id='diy-enhancement-settings';form.style.cssText='position:fixed;right:8px;bottom:42px;z-index:2147483647;width:310px;padding:12px;display:flex;flex-direction:column;gap:9px;background:var(--diy-surface,Canvas);color:var(--diy-ink,CanvasText);border:1px solid var(--diy-rule);border-radius:8px;box-shadow:0 8px 30px #0008;font:12px system-ui;';
     const title=document.createElement('strong');
+    const header=document.createElement('div');header.className='diy-settings-header';
+    const versionBadge=document.createElement('button');versionBadge.type='button';versionBadge.className='diy-version-badge';versionBadge.onclick=requestUpdateCheck;
+    settingsVersionBadge=versionBadge;header.append(title,versionBadge);
     const position = settingSelectRow('统计栏位置', metricsPosition, metricsPositions);
     position.select.id = 'diy-metrics-position';
     position.select.addEventListener('change', () => {
@@ -339,7 +386,7 @@
     let messageKey='';const message=document.createElement('div');message.setAttribute('role','status');message.hidden=true;
     const actions=document.createElement('div');actions.style.cssText='display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;';
     const restoreDismissed=document.createElement('button');restoreDismissed.type='button';restoreDismissed.onclick=()=>{dismissedRecent.clear();dismissedAt={};try{localStorage.setItem('diy-dismissed-recent-conversations','[]');localStorage.setItem('diy-dismissed-recent-at','{}');}catch{}recentSignature='';message.hidden=false;messageKey='已恢复全部手动移除的会话。';message.textContent=L(messageKey);mountPanel();};
-    const close=document.createElement('button');close.type='button';close.onclick=()=>{form.remove();settingsFormRefresh=null;settingsButton.focus({preventScroll:true});};
+    const close=document.createElement('button');close.type='button';close.onclick=()=>{form.remove();settingsFormRefresh=null;settingsVersionBadge=null;settingsButton.focus({preventScroll:true});};
     restoreDismissed.className='diy-action';close.className='diy-action diy-close';
     const refreshLabels=()=>{title.textContent=L('侧栏增强设置');projectSort.text.textContent=L('项目按最近主动使用排序');quick.text.textContent=L('输入框下方快捷会话栏');right.text.textContent=L('右侧当前会话历史提问');allowReturn.text.textContent=L('移除的会话再次活动后回到快捷栏');capacityRetry.text.textContent=L('失败会话每 10 秒自动重试');language.text.textContent=L('界面语言');language.select.setAttribute('aria-label',L('界面语言'));for(const option of language.select.options)option.textContent=L(option.dataset.label);message.textContent=L(messageKey);form.setAttribute('aria-label',title.textContent);restoreDismissed.textContent=L('恢复已移除会话');close.textContent=L('关闭');};
     projectSort.input.addEventListener('change',()=>setEnabled(projectSort.input.checked));
@@ -350,13 +397,14 @@
     language.select.addEventListener('change',()=>setUiLanguagePreference(language.select.value));
     actions.append(restoreDismissed,close);
     const opening = openingSettings();
-    form.append(title,language.row,position.row,projectSort.row,quick.row,right.row,allowReturn.row,capacityRetry.row,opening,separator,message,actions);
+    form.append(header,language.row,position.row,projectSort.row,quick.row,right.row,allowReturn.row,capacityRetry.row,opening,separator,message,actions);
     document.body.append(form);
     settingsFormRefresh = () => {
       refreshLabels();
       opening.refreshLabels?.();
       position.text.textContent = L('统计栏位置');
       for (const option of position.select.options) option.textContent = L(option.dataset.label);
+      refreshUpdateBadge();
     };
     settingsFormRefresh();
   };
@@ -435,6 +483,7 @@
   metricsDetails.setAttribute('aria-labelledby','diy-metrics-heading');
   metricsDetails.innerHTML = `
     <header><strong id="diy-metrics-heading"></strong><button class="meter-close" type="button">×</button></header>
+    <div id="diy-metrics-remote-note" class="meter-remote-note" role="status" hidden></div>
     <div class="meter-hero"><div class="meter-label" data-label="total"></div><div class="meter-number"><b data-value="total"></b><small>Token</small></div>
     </div>
     <section class="meter-section"><table class="meter-breakdown"><thead><tr><th scope="col" data-label="breakdown"></th><th scope="col" data-label="session"></th><th scope="col" data-label="request"></th></tr></thead><tbody>
@@ -449,6 +498,7 @@
     <section class="meter-section"><div class="meter-line"><b data-label="speed"></b><strong data-value="speed"></strong></div><small data-value="timing"></small></section>
     <section class="meter-section"><div class="meter-line"><b data-label="context"></b><strong data-value="contextPct"></strong></div><div class="meter-track"><i data-fill="context"></i></div><small data-value="context"></small></section>`;
   const closeMetrics = metricsDetails.querySelector('.meter-close');
+  const remoteMetricsNote = metricsDetails.querySelector('#diy-metrics-remote-note');
   closeMetrics.onclick = () => { metricsDetails.hidePopover(); lastMeterTrigger?.focus({preventScroll:true}); };
   const cells = [...metricsDetails.querySelectorAll('[data-label],[data-value]')];
   const meterFills=Object.fromEntries([...metricsDetails.querySelectorAll('[data-fill]')].map(n=>[n.dataset.fill,n]));
@@ -480,6 +530,7 @@
       pill.setAttribute('aria-label',label);
     },
     jump:item=>focusHistoryTurn(item,document.createElement('div'))});
+  metricsDetails.insertBefore(remoteMetricsNote,metricsDetails.children[1]||null);
   compactCSS.textContent += `/* dashboard styles */`;
   function mountMetricsHeader(){
     const threadId = currentHistoryThreadId();
@@ -540,6 +591,7 @@
     #diy-metrics-heading {font-size:14px;font-weight:650;}
     .meter-close {display:grid;place-items:center;line-height:1;width:25px;height:25px;border:0;border-radius:6px;color:var(--meter-muted);background:transparent;font-size:19px;cursor:pointer;}
     .meter-close:hover {background:var(--meter-rule);}
+    .meter-remote-note {margin:9px 0 0;padding:8px 10px;border:1px solid color-mix(in srgb,var(--meter-accent) 24%,var(--meter-rule));border-radius:8px;background:color-mix(in srgb,var(--meter-accent) 7%,transparent);color:var(--meter-muted);font-size:11px;line-height:1.45;}
     .meter-hero {margin:9px 0 3px;padding:12px 14px 10px;border-radius:10px;border:1px solid color-mix(in srgb,var(--meter-accent) 23%,var(--meter-rule));background:linear-gradient(110deg,color-mix(in srgb,var(--meter-accent) 12%,transparent),color-mix(in srgb,var(--meter-accent) 3%,transparent));}
     .meter-label,#diy-thread-metrics-details small {font-size:11px;color:var(--meter-muted);}
     .meter-number {justify-content:start;align-items:baseline;gap:6px;margin:1px 0 8px;}
@@ -560,7 +612,14 @@
     #diy-enhancement-settings button:hover {filter:brightness(1.15);}
     #diy-enhancement-settings button:focus-visible {outline:2px solid var(--codex-theme-accent-color,Highlight);outline-offset:2px;}
     #diy-enhancement-settings .diy-action { border:1px solid #68717e; border-radius:6px; background:#34383e; color:white; font:600 12px system-ui; padding:5px 11px; min-height:29px; cursor:pointer; }
-    #diy-enhancement-settings .diy-close { background:#28599a; border-color:#5481bd; }`;
+    #diy-enhancement-settings .diy-close { background:#28599a; border-color:#5481bd; }
+    #diy-enhancement-settings .diy-settings-header { display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:29px; }
+    #diy-enhancement-settings .diy-settings-header strong { min-width:0;font-size:13px;font-weight:650; }
+    #diy-enhancement-settings .diy-version-badge { position:relative;flex:0 0 auto;min-width:50px;padding:4px 8px;border:1px solid var(--diy-rule);border-radius:999px;background:var(--diy-soft,Canvas);color:var(--diy-ink,CanvasText);font:650 11px/1.2 system-ui;font-variant-numeric:tabular-nums;cursor:pointer; }
+    #diy-enhancement-settings .diy-version-badge.has-update { border:2px solid transparent;background:linear-gradient(var(--diy-surface,Canvas),var(--diy-surface,Canvas)) padding-box,conic-gradient(#ff4d8d,#ffb84d,#63e6be,#58a6ff,#a78bfa,#ff4d8d) border-box;box-shadow:0 0 0 1px color-mix(in srgb,var(--diy-surface,Canvas) 65%,transparent),0 0 12px color-mix(in srgb,#58a6ff 38%,transparent);animation:diy-update-ring 2.8s linear infinite; }
+    #diy-enhancement-settings .diy-version-badge.is-busy { cursor:wait;opacity:.72; }
+    @keyframes diy-update-ring { to { filter:hue-rotate(360deg); } }
+    @media (prefers-reduced-motion:reduce) { #diy-enhancement-settings .diy-version-badge.has-update { animation:none; } }`;
   let metricsSignature = '';
   function renderThreadMetrics() {
     const {key:threadId, metrics:m, items} = currentConversationData();
@@ -578,6 +637,18 @@
     const speed = previous?.durationMs > 0 && Number.isFinite(previous.output)
       ? (1000 * previous.output / previous.durationMs).toFixed(1) : '—';
     const title = label('当前会话统计','Conversation statistics');
+    let remoteNote='';
+    if(m?.remoteUsageUnavailable) remoteNote=label(
+      '暂未读到远程 Token 用量。可查看已返回的轮次耗时与工具时间线。',
+      'Remote token usage is unavailable. Turn timing and tool events are shown when available.');
+    else if(m?.remoteUsagePartial) remoteNote=label(
+      '请求趋势和参考费用覆盖当前分支记录。继承的历史仅显示可用的轮次和耗时。',
+      'Request trends and cost estimates cover the current branch log. Inherited turns show available timing.');
+    else if(m?.remote && !m.board?.points.some(point=>point.priceable!==false)) remoteNote=label(
+      '当前已取得远程用量摘要。逐请求用量和参考费用等待会话记录。',
+      'Remote usage summary is available. Per-request usage and cost require the session log.');
+    remoteMetricsNote.hidden = !remoteNote;
+    remoteMetricsNote.textContent = remoteNote;
     const names = {total:label('累计用量','Total usage'),input:label('输入','Input'),output:label('输出','Output'),
       breakdown:label('Token 明细','Token breakdown'),session:label('会话累计','Session'),request:label('最近请求','Last request'),allTokens:label('合计','Total'),
       read:label('缓存读取','Cache reads'),uncached:label('未命中缓存','Uncached input'),reasoning:label('推理 Token','Reasoning tokens'),
@@ -629,16 +700,35 @@
   const emptyHistory = [];
   let remoteConversation = null;
 
+  function routeLocation() {
+    const route=findViewRouter()?.state?.location;
+    return route || {pathname:location.pathname,search:location.search};
+  }
+  function decodeRouteValue(value) {
+    if(typeof value!=='string'||!value)return '';
+    try{return decodeURIComponent(value);}catch{return value;}
+  }
+  function routeThreadId(route) {
+    const direct=route?.threadId||route?.conversationId||route?.params?.threadId;
+    if(typeof direct==='string'&&direct)return decodeRouteValue(direct);
+    const match=String(route?.pathname||'').match(/\/(?:local|remote|ssh|thread|conversation)\/([^/?#]+)/i);
+    return match?decodeRouteValue(match[1]):'';
+  }
   function activeRemoteChat() {
-    const route = findViewRouter()?.state?.location;
-    const id = route?.pathname.match(/^\/local\/([^/]+)\/?$/)?.[1];
-    const hostId = new URLSearchParams(route?.search).get('hostId');
-    if (!id || !hostId || hostId === 'local') return null;
-    try {
-      const threadId = decodeURIComponent(id);
-      return {hostId, threadId, key:JSON.stringify([hostId,threadId])};
-    }
-    catch { return null; }
+    const route=routeLocation(),params=new URLSearchParams(route?.search||location.search||'');
+    const hostId=params.get('hostId')||params.get('remoteHostId')||params.get('host')
+      ||route?.hostId||route?.remoteHostId||route?.state?.hostId||'';
+    const threadId=routeThreadId(route);
+    if(!threadId||!hostId||hostId==='local')return null;
+    return {hostId,threadId,key:JSON.stringify([hostId,threadId]),source:'remote'};
+  }
+  function remoteDiagnostic(code,details={}) {
+    const entry={time:Date.now(),code,...details};
+    const list=Array.isArray(window.__diyRemoteDiagnostics)?window.__diyRemoteDiagnostics:[];
+    const previous=list.at(-1);
+    if(previous?.code===code&&JSON.stringify(previous.details)===JSON.stringify(details)&&entry.time-previous.time<5000)return;
+    list.push({...entry,details});
+    window.__diyRemoteDiagnostics=list.slice(-30);
   }
 
   function currentConversationData() {
@@ -653,12 +743,51 @@
       metrics:ready ? window.__diyThreadMetrics : null};
   }
 
+  function remoteUsageNumber(value,...keys) {
+    if(!value||typeof value!=='object')return null;
+    for(const key of keys){const n=value[key];if(Number.isFinite(n))return Number(n);if(typeof n==='string'&&n.trim()&&Number.isFinite(Number(n)))return Number(n);}
+    return null;
+  }
+  function remoteUsageRecord(value) {
+    if(!value||typeof value!=='object')return null;
+    const record={
+      total_tokens:remoteUsageNumber(value,'total_tokens','totalTokens','total'),
+      input_tokens:remoteUsageNumber(value,'input_tokens','inputTokens','input'),
+      output_tokens:remoteUsageNumber(value,'output_tokens','outputTokens','output'),
+      cached_input_tokens:remoteUsageNumber(value,'cached_input_tokens','cachedInputTokens','cacheReadTokens','cached'),
+      reasoning_output_tokens:remoteUsageNumber(value,'reasoning_output_tokens','reasoningOutputTokens','reasoningTokens','reasoning')
+    };
+    return Object.values(record).some(Number.isFinite)?record:null;
+  }
+  function normalizeRemoteUsage(candidate) {
+    if(!candidate||typeof candidate!=='object')return null;
+    const root=candidate.latestTokenUsageInfo || candidate.tokenUsage || candidate.token_usage || candidate.usage || candidate;
+    const totalSource=root.total||root.totalUsage||root.threadTokenUsage||root.thread_token_usage||root.total_token_usage||root.cumulative
+      ||(remoteUsageRecord(root)?root:null);
+    const lastSource=root.last||root.lastRequest||root.lastUsage||root.last_token_usage||root.latest
+      ||(remoteUsageRecord(root)?root:null);
+    const total=remoteUsageRecord(totalSource),last=remoteUsageRecord(lastSource);
+    const contextWindow=remoteUsageNumber(root,'modelContextWindow','model_context_window','contextWindow','context_window')
+      ?? remoteUsageNumber(candidate,'modelContextWindow','model_context_window','contextWindow','context_window');
+    if(!total&&!last&&!Number.isFinite(contextWindow))return null;
+    return {total,last,contextWindow:Number.isFinite(contextWindow)?contextWindow:null,model:candidate.model||root.model||''};
+  }
+  function remoteUsageKeyMatches(key,hostId,threadId,usageKey) {
+    const matches = value => (value?.hostId===hostId && (value.threadId??value.conversationId)===threadId)
+      || (Array.isArray(value) && value[0]===hostId && value[1]===threadId);
+    if(key===usageKey||matches(key))return true;
+    if(typeof key!=='string')return false;
+    try { return matches(JSON.parse(key)); }
+    catch { return false; }
+  }
   function readRemoteBindings({hostId,threadId}) {
     const usageKey = JSON.stringify({hostId,threadId});
     const roots = [
       document.querySelector('[data-app-action-sidebar-thread-active="true"]'),
       document.querySelector('[data-app-action-sidebar-thread-row]'),
       document.querySelector('[data-user-message-bubble]'),
+      document.querySelector('main'),
+      document.querySelector('[data-app-shell-header-toolbar]'),
       visibleComposer()
     ].filter(Boolean);
     const fibers = new Set(), scopes = new Set(), families = new Set();
@@ -686,10 +815,11 @@
                 }
                 if (!usage) {
                   for (const [key,slot] of group) {
-                    if (key !== usageKey && (key?.hostId !== hostId || key?.threadId !== threadId)) continue;
+                    if (!remoteUsageKeyMatches(key,hostId,threadId,usageKey)) continue;
                     const candidate = read(slot);
-                    if (Number.isFinite(candidate?.last?.inputTokens) && Number.isFinite(candidate?.total?.totalTokens)) {
-                      usage = candidate;
+                    const normalized=normalizeRemoteUsage(candidate);
+                    if (normalized) {
+                      usage = normalized;
                       break;
                     }
                   }
@@ -701,18 +831,141 @@
         }
       }
     }
+    if(!client)remoteDiagnostic('remote-client-unavailable',{hostId,threadId});
+    else if(!usage)remoteDiagnostic('remote-usage-unavailable',{hostId,threadId});
+    else remoteDiagnostic('remote-usage-ready',{hostId,threadId});
     return {client,usage};
   }
 
   function remoteUsageMetrics(usage) {
-    const normalize = value => ({
-      total_tokens:value.totalTokens, input_tokens:value.inputTokens, output_tokens:value.outputTokens,
-      cached_input_tokens:value.cachedInputTokens, reasoning_output_tokens:value.reasoningOutputTokens
-    });
-    return {
-      total:normalize(usage.total), lastRequest:normalize(usage.last),
-      contextWindow:usage.modelContextWindow > 0 ? usage.modelContextWindow : null
+    if(!usage)return null;
+    return {total:usage.total||null,lastRequest:usage.last||null,
+      contextWindow:usage.contextWindow>0?usage.contextWindow:null,model:usage.model||''};
+  }
+  function remoteTurnUsage(turn) {
+    if(!turn||typeof turn!=='object')return null;
+    const candidates=[turn.usage,turn.tokenUsage,turn.token_usage,turn.metrics,turn,...(Array.isArray(turn.items)?turn.items:[])];
+    for(const candidate of candidates){const normalized=normalizeRemoteUsage(candidate);if(normalized)return normalized;}
+    return null;
+  }
+  function remoteTimestamp(value) {
+    if(Number.isFinite(value))return value>1e12?value:value*1000;
+    if(typeof value==='string'){const n=Date.parse(value);if(Number.isFinite(n))return n;}
+    return null;
+  }
+  function remoteItemPhase(type) {
+    if(type==='contextCompaction')return ['compaction','上下文压缩'];
+    if(type==='reasoning')return ['reasoning','模型推理'];
+    if(type==='agentMessage')return ['response','模型回复'];
+    if(type==='commandExecution')return ['tool','命令执行'];
+    if(type==='dynamicToolCall')return ['tool-dynamic','工具调用'];
+    if(type==='fileChange')return ['tool-file','文件修改'];
+    if(type==='listFiles')return ['tool-files','文件列表'];
+    if(type==='search')return ['tool-search','搜索'];
+    if(type==='webSearch')return ['tool-search','联网搜索'];
+    if(type==='read')return ['tool-read','文件读取'];
+    if(/toolCall$/.test(type||''))return ['tool-call','工具调用'];
+    return null;
+  }
+  function remoteItemName(item,fallback) {
+    let value=item.command??item.tool??item.toolName??item.name??item.query??item.path??item.summary??'';
+    if(Array.isArray(value))value=value.join(' ');
+    if(item.type==='fileChange'&&item.changes&&typeof item.changes==='object'){
+      const paths=Array.isArray(item.changes)?item.changes.map(change=>change?.path):Object.keys(item.changes);
+      value=paths.filter(path=>typeof path==='string').map(path=>path.split(/[\\/]/).pop()).join(' · ')||value;
+    }
+    value=typeof value==='string'?value.replace(/\s+/g,' ').trim():'';
+    return (value||fallback).slice(0,160);
+  }
+  function remoteItemTiming(item) {
+    const start=item.startedAtMs??item.started_at_ms??remoteTimestamp(item.startedAt??item.started_at);
+    let end=item.completedAtMs??item.completed_at_ms??remoteTimestamp(item.completedAt??item.completed_at);
+    const duration=Number.isFinite(item.durationMs)?item.durationMs:null;
+    if(!Number.isFinite(end)&&Number.isFinite(start)&&Number.isFinite(duration))end=start+duration;
+    return {start,end,duration};
+  }
+  function remoteUnionMs(events) {
+    const ranges=events.filter(event=>Number.isFinite(event.start)&&Number.isFinite(event.end)&&event.end>=event.start)
+      .map(event=>[event.start,event.end]).sort((a,b)=>a[0]-b[0]);
+    if(!ranges.length)return null;
+    let end=-Infinity,total=0;
+    for(const [start,finish] of ranges){total+=Math.max(0,finish-Math.max(start,end));end=Math.max(end,finish);}
+    return total;
+  }
+  function remoteMetricsFromTurns(base,turns,items=[],rollout=null,modelHint='') {
+    const points=[],rows=[],activity=[],compactions=[],fileMap=new Map();
+    const questions=new Map(), storedTurns=new Map(rollout?.turns.map(turn=>[turn.id,turn]));
+    items.forEach((item,index)=>{if(!questions.has(item.nativeTurnId))questions.set(item.nativeTurnId,index);});
+    for(let index=0;index<turns.length;index++){
+      const turn=turns[index],usage=remoteTurnUsage(turn),last=usage?.last||usage?.total;
+      const started=remoteTimestamp(turn.startedAt??turn.started_at??turn.startTime);
+      const ended=remoteTimestamp(turn.completedAt??turn.completed_at??turn.endTime);
+      const elapsed=Number.isFinite(turn.durationMs)?turn.durationMs
+        :Number.isFinite(started)&&Number.isFinite(ended)?Math.max(0,ended-started):null;
+      const stored=storedTurns.get(turn.id), question=questions.get(turn.id);
+      const model=stored?.model||turn.model||usage?.model||base?.model||modelHint;
+      const row={id:turn.id||'remote-turn-'+index,question,requests:stored?.requests??(last?1:null),
+        input:stored?.input??last?.input_tokens??null,output:stored?.output??last?.output_tokens??null,
+        ms:stored?.ms??elapsed,first:stored?.first??null,model,
+        start:stored?.start??started,intervals:[],markers:[]};
+      if(turn.status==='failed'||turn.status==='error')row.markers.push({kind:'error'});
+      if(turn.status==='interrupted'||turn.status==='aborted')row.markers.push({kind:'aborted'});
+      if(last){
+        const point={input:last.input_tokens,output:last.output_tokens,cached:last.cached_input_tokens,
+          reasoning:last.reasoning_output_tokens,seq:question,turn:turn.id,time:started,model,priceable:false};
+        points.push(point);
+      }
+      for(const item of Array.isArray(turn.items)?turn.items:[]){
+        const phase=remoteItemPhase(item?.type);
+        if(!phase)continue;
+        const timing=remoteItemTiming(item),name=remoteItemName(item,phase[1]);
+        const failed=item.exitCode!==undefined&&item.exitCode!==null?item.exitCode!==0:/fail|error|cancel/i.test(item.status||'');
+        if(Number.isFinite(timing.start)&&Number.isFinite(timing.end)&&timing.end>timing.start&&row.intervals.length<300){
+          row.intervals.push({start:timing.start,end:timing.end,name,kind:item.type,phase:phase[0],phaseLabel:phase[1]});
+        }
+        if(phase[0]==='compaction'){
+          compactions.push({time:timing.start??timing.end??started,seq:question});
+        }else if(phase[0]==='tool'||phase[0].startsWith('tool-')){
+          const event={kind:item.type,seq:question,turn:turn.id,time:timing.start??timing.end??started,
+            start:timing.start,end:timing.end,ms:timing.duration,name,failed};
+          activity.push(event);
+          if(item.type==='fileChange'&&item.changes&&typeof item.changes==='object'){
+            const paths=Array.isArray(item.changes)?item.changes.map(change=>change?.path):Object.keys(item.changes);
+            for(const filePath of paths.filter(path=>typeof path==='string' && path)){
+              const name=String(filePath).split(/[\\/]/).pop()||String(filePath);
+              const previous=fileMap.get(filePath)||{name,changed:true,kind:item.type,count:0,seq:question};
+              previous.count++;previous.seq=question;fileMap.set(filePath,previous);
+            }
+          }
+        }
+      }
+      if(last||Number.isFinite(row.ms)||stored?.requests||Number.isInteger(question))rows.push(row);
+    }
+    const sample = points.at(-1);
+    const diskIsNewer=(rollout?.total?.total_tokens??-1)>(base?.total?.total_tokens??-1);
+    const primary=diskIsNewer?rollout:base, secondary=diskIsNewer?base:rollout;
+    const lastRequest=primary?.lastRequest||secondary?.lastRequest||(sample?{
+      input_tokens:sample.input,output_tokens:sample.output,cached_input_tokens:sample.cached,
+      reasoning_output_tokens:sample.reasoning
+    }:null);
+    const contextWindow=primary?.contextWindow??secondary?.contextWindow??null;
+    const total=primary?.total||secondary?.total||null;
+    const loggedPoints=rollout?.points.map(point=>({...point,seq:questions.get(point.turn)}));
+    const lastCompleted=rows.findLast(row=>row.ms>0);
+    const toolActivity=activity.filter(event=>event.kind);
+    const board={
+      model:base?.model||rollout?.model||sample?.model||modelHint,points:loggedPoints?.length?loggedPoints:points,turns:rows,context:null,
+      compactions,activity:activity.slice(-250),files:[...fileMap.values()],
+      toolsBySize:[],largestOutputs:[],changedFiles:[...fileMap.values()].filter(file=>file.changed).map(file=>file.name),
+      failures:toolActivity.filter(event=>event.failed).slice(-3).reverse(),
+      slowest:toolActivity.filter(event=>Number.isFinite(event.ms)).sort((a,b)=>b.ms-a.ms).slice(0,3),
+      tools:{count:toolActivity.length,failed:toolActivity.filter(event=>event.failed).length,ms:remoteUnionMs(toolActivity)}
     };
+    return {...base,total,lastRequest,contextWindow,remote:true,
+      previous:lastCompleted?{output:lastCompleted.output,durationMs:lastCompleted.ms}:null,
+      remoteUsageUnavailable:!lastRequest&&!total,
+      remoteUsagePartial:!!rollout?.partial,
+      board};
   }
 
   function remoteHistoryItems(chat, turns) {
@@ -730,7 +983,7 @@
           const user = files.length ? '# Files mentioned by the user:\n\n' + files.map(name=>'## '+name).join('\n') + '\n\n## My request:\n'+text : text;
           if (!user) continue;
           items.push({id:chat.key+':'+message.id, nativeMessageId:message.id, nativeTurnId:turn.id, user, assistant:'',
-            title:'第 '+(items.length+1)+' 条提问', time:turn.startedAt > 0 ? turn.startedAt*1000 : null});
+            title:'第 '+(items.length+1)+' 条提问', time:remoteTimestamp(turn.startedAt??turn.started_at??turn.startTime)});
         } else if (message?.type === 'agentMessage' && typeof message.text === 'string' && items.length) {
           const item = items[items.length-1];
           item.assistant = [item.assistant,message.text].filter(Boolean).join('\n\n').slice(0,100000);
@@ -767,26 +1020,88 @@
     return result.thread.turns;
   }
 
+  async function fetchRemoteRollout(client,chat,state,current) {
+    if (state.readingRollout || Date.now() < state.nextRollout) return;
+    state.readingRollout = true;
+    state.nextRollout = Date.now() + 30000;
+    try {
+      if (!state.rolloutPath) {
+        const {thread} = await client.sendRequest('thread/read',{threadId:chat.threadId,includeTurns:false});
+        if (!current() || thread?.id !== chat.threadId) return;
+        state.model = typeof thread.model === 'string' ? thread.model : '';
+        const path = typeof thread.path === 'string' ? thread.path : '';
+        const parts = path.replaceAll('\\','/').split('/');
+        const basename = parts.pop();
+        if (!/^(?:\/|[a-z]:[\\/])/i.test(path) || parts.includes('..') || parts.includes('.')
+          || !parts.some(part=>part==='sessions'||part==='archived_sessions')
+          || !basename.startsWith('rollout-') || !basename.endsWith('-'+chat.threadId+'.jsonl')) {
+          state.nextRollout = Date.now()+120000;
+          return;
+        }
+        state.rolloutPath = path;
+      }
+      const params = {path:state.rolloutPath};
+      const meta = await client.sendRequest('fs/getMetadata',params);
+      if (!current()) return;
+      if (meta?.isFile !== true || meta.isSymlink || !Number.isSafeInteger(meta.sizeBytes) || meta.sizeBytes <= 0 || meta.sizeBytes > REMOTE_ROLLOUT_LIMIT) {
+        state.nextRollout = Date.now()+120000;
+        return;
+      }
+      const revision = meta.modifiedAtMs+':'+meta.sizeBytes;
+      if (state.rolloutAck===revision || state.pendingRollout?.revision===revision) return;
+      const result = await client.sendRequest('fs/readFile',params);
+      if (!current() || typeof result?.dataBase64!=='string' || result.dataBase64.length>Math.ceil(REMOTE_ROLLOUT_LIMIT/3)*4) return;
+      state.pendingRollout = {key:chat.key,threadId:chat.threadId,revision,encoded:result.dataBase64};
+    } catch {
+      state.rolloutPath = null;
+      state.nextRollout = Date.now()+120000;
+    } finally {
+      state.readingRollout = false;
+    }
+  }
+  function takeRemoteRollout() {
+    const state = remoteConversation;
+    if (!state || activeRemoteChat()?.key!==state.key) return null;
+    const pending = state.pendingRollout;
+    state.pendingRollout = null;
+    return pending || null;
+  }
+  function updateRemoteMetrics(state) {
+    state.metrics=remoteMetricsFromTurns(state.baseUsage,state.turns,state.items,state.rollout,state.model);
+  }
   function refreshRemoteConversation() {
     const chat = activeRemoteChat();
     if (!chat) { remoteConversation = null; return; }
-    if (remoteConversation?.key !== chat.key) remoteConversation = {key:chat.key,items:emptyHistory,turns:[],nextPoll:0,nextHistory:0};
+    if (remoteConversation?.key !== chat.key) remoteConversation = {key:chat.key,items:emptyHistory,turns:[],nextPoll:0,nextHistory:0,nextRollout:0};
     const state = remoteConversation;
     const now = Date.now();
     if (now < state.nextPoll) return;
     state.nextPoll = now + 1800;
     const {client,usage} = readRemoteBindings(chat);
-    if (usage) state.metrics = remoteUsageMetrics(usage);
+    const report = window.__diyRemoteRolloutStats;
+    const newReport = report?.key === state.key && state.rolloutAck !== report.revision;
+    if (newReport) {
+      state.rolloutAck = report.revision;
+      state.rollout = report.metrics;
+    }
+    const usageSignature=usage?JSON.stringify(usage):null;
+    if(usage && state.usageSignature!==usageSignature) {
+      state.usageSignature=usageSignature;
+      state.baseUsage=remoteUsageMetrics(usage);
+      updateRemoteMetrics(state);
+    } else if(newReport || !state.metrics) updateRemoteMetrics(state);
+    const current = () => !disposed && remoteConversation === state && activeRemoteChat()?.key === state.key;
+    if(client && document.visibilityState==='visible') void fetchRemoteRollout(client,chat,state,current);
     if (!client || state.loading || now < state.nextHistory) {
       if (!client && !state.ready) state.failed = true;
       return;
     }
     state.loading = true;
-    const current = () => !disposed && remoteConversation === state && activeRemoteChat()?.key === state.key;
     void readRemoteTurns(client,chat.threadId,state.turns,current).then(turns=>{
       if (!turns || !current()) return;
       state.turns = turns;
       state.items = remoteHistoryItems(chat,turns);
+      updateRemoteMetrics(state);
       state.ready = true;
       state.failed = false;
       state.nextHistory = Date.now() + (turns.at(-1)?.status === 'inProgress' ? 6500 : 18000);
@@ -1527,7 +1842,7 @@
     return false;
   }
   function selectedThreadId(){
-    const route=findViewRouter()?.state?.location?.pathname||location.pathname,parts=route.split('/');let routeId='';if(parts[1]==='local'&&parts[2]){try{routeId=decodeURIComponent(parts[2]);}catch{}}
+    const route=routeLocation(),routeId=routeThreadId(route);
     const id=routeId||document.querySelector('[data-app-action-sidebar-thread-active="true"]')?.getAttribute('data-app-action-sidebar-thread-id')?.replace(/^local:/,'')||'';
     return [...recentThreadAliases].find(([,alias])=>alias.clientThreadId===id)?.[0]||id;
   }
@@ -1539,7 +1854,7 @@
     if(disposed)return;performanceStats.uiRefreshes++;
     refreshRemoteConversation();
     if(!nativeClient&&!runtimeConnecting)void connectRuntime();
-    if(window.__diySidebarSnapshotReady!==true){mountInputHistoryPanel();return;}
+    if(window.__diySidebarSnapshotReady!==true){mountInputHistory();mountInputHistoryPanel();return;}
     const source=window.__diySidebarRecent||[],catalog=window.__diySidebarProjects||[];seedUsage(source,catalog);
     const candidates=[...source,...projectDraftsFor(source)],activeId=selectedThreadId();
     for(const [id,alias]of recentThreadAliases){const draft=usageState.threads[alias.clientThreadId];if(draft&&(draft.usedAt||0)>(usageState.threads[id]?.usedAt||0)){usageState.threads[id]={...draft};if(draft.projectId&&usageState.projects[draft.projectId]?.threadId===alias.clientThreadId)usageState.projects[draft.projectId].threadId=id;persistUsage();}}
@@ -1581,7 +1896,7 @@
     updateSettingsButton();
     try{localStorage.setItem(STORAGE,enabled?'on':'off');}catch{}
   }
-  window[KEY]={version:VERSION,get uiLanguage(){return uiLanguage;},get uiLanguagePreference(){return uiLanguagePreference;},setUiLanguagePreference,get enabled(){return enabled;},get quickBarEnabled(){return quickBarEnabled;},get rightPanelEnabled(){return rightPanelEnabled;},get allowDismissedReturn(){return allowDismissedReturn;},get capacityRetryEnabled(){return capacityRetryEnabled;},get stats(){return stats;},get performanceStats(){return {...performanceStats};},get runtimeConnected(){return !!nativeClient;},getCurrentProjectThreadIds:currentProjectThreadIds,getActiveThreadId:()=>recentActiveId,getObservedRunningIds:()=>[...observedActive],getQuickbarState:()=>({visible:recentItems.map(item=>({id:item.id,group:quickbarGroup(item),active:item.active,state:item.state})),overflow:overflowItems.length,order:recentOrder.slice()}),apply,refreshUI:mountPanel,setEnabled,setQuickBarEnabled,setRightPanelEnabled,setAllowDismissedReturn,setCapacityRetryEnabled,dispose(){document.removeEventListener('click',onUserSidebarAction,true);window.removeEventListener('storage',onUsageStorage);document.removeEventListener('dragover',onHistoryDragOver,true);document.removeEventListener('drop',onHistoryDrop,true);anchorResizeObserver.disconnect();window.removeEventListener('resize',queueAnchorRect);if(anchorRectFrame)cancelAnimationFrame(anchorRectFrame);if(projectApplyTimer!==null)clearTimeout(projectApplyTimer);document.removeEventListener('click',queueOutputPanelBridgeSync,true);document.removeEventListener('pointerdown',queueOutputPanelBridgeSync,true);window.removeEventListener('keydown',onOutputPanelBridgeKey,true);window.removeEventListener('blur',queueOutputPanelBridgeSync);if(outputPanelBridgeTimer!==null)clearTimeout(outputPanelBridgeTimer);for(const stale of document.querySelectorAll('.diy-output-panel-right-bridge')){stale.classList.remove('diy-output-panel-right-bridge');stale.style.removeProperty('--diy-output-panel-shift');}for(const stale of document.querySelectorAll('.diy-output-panel-right-portal'))stale.classList.remove('diy-output-panel-right-portal');recentBar.removeEventListener('scroll',onRecentBarScroll);recentBar.removeEventListener('wheel',onRecentBarWheel);if(recentRenderFrame)cancelAnimationFrame(recentRenderFrame);if(uiRefreshTimer!==null)clearTimeout(uiRefreshTimer);if(capacityRetryTimer!==null)clearInterval(capacityRetryTimer);if(capacityRetryScanTimer!==null)clearTimeout(capacityRetryScanTimer);capacityRetryObserver?.disconnect();closeRecentMenu();document.removeEventListener('pointerdown',recentMenuOutside,true);window.removeEventListener('keydown',recentMenuKey,true);window.removeEventListener('blur',closeRecentMenu);disposed=true;uiObserver.disconnect();if(typeof nativeUnsubscribe==='function')nativeUnsubscribe();spinCSS.remove();setEnabled(false);compactCSS.remove();settingsButton.onclick=null;historyCollapseButton.onclick=null;historyExpandButton.onclick=null;historyExpandButton.remove();document.getElementById('diy-enhancement-settings')?.remove();window.removeEventListener('resize',positionOpenMetrics);window.removeEventListener('resize',positionMoreMenu);metricsObserver.disconnect();document.querySelectorAll('.diy-turn-usage').forEach(n=>n.remove());metricsButton.remove();metricsDetails.remove();historyPanel.remove();historyContainer.remove();panel.remove();recentDock.remove();recentBar.remove();recentProjectsSection.remove();window[KEY]={version:VERSION,disposed:true};}};
+  window[KEY]={version:VERSION,build:BUILD,takeRemoteRollout,get uiLanguage(){return uiLanguage;},get uiLanguagePreference(){return uiLanguagePreference;},setUiLanguagePreference,get enabled(){return enabled;},get quickBarEnabled(){return quickBarEnabled;},get rightPanelEnabled(){return rightPanelEnabled;},get allowDismissedReturn(){return allowDismissedReturn;},get capacityRetryEnabled(){return capacityRetryEnabled;},get stats(){return stats;},get performanceStats(){return {...performanceStats};},get runtimeConnected(){return !!nativeClient;},getCurrentProjectThreadIds:currentProjectThreadIds,getActiveThreadId:()=>recentActiveId,getObservedRunningIds:()=>[...observedActive],getQuickbarState:()=>({visible:recentItems.map(item=>({id:item.id,group:quickbarGroup(item),active:item.active,state:item.state})),overflow:overflowItems.length,order:recentOrder.slice()}),apply,refreshUI:mountPanel,refreshUpdateBadge,setEnabled,setQuickBarEnabled,setRightPanelEnabled,setAllowDismissedReturn,setCapacityRetryEnabled,dispose(){document.removeEventListener('click',onUserSidebarAction,true);window.removeEventListener('storage',onUsageStorage);document.removeEventListener('dragover',onHistoryDragOver,true);document.removeEventListener('drop',onHistoryDrop,true);anchorResizeObserver.disconnect();window.removeEventListener('resize',queueAnchorRect);if(anchorRectFrame)cancelAnimationFrame(anchorRectFrame);if(projectApplyTimer!==null)clearTimeout(projectApplyTimer);document.removeEventListener('click',queueOutputPanelBridgeSync,true);document.removeEventListener('pointerdown',queueOutputPanelBridgeSync,true);window.removeEventListener('keydown',onOutputPanelBridgeKey,true);window.removeEventListener('blur',queueOutputPanelBridgeSync);if(outputPanelBridgeTimer!==null)clearTimeout(outputPanelBridgeTimer);for(const stale of document.querySelectorAll('.diy-output-panel-right-bridge')){stale.classList.remove('diy-output-panel-right-bridge');stale.style.removeProperty('--diy-output-panel-shift');}for(const stale of document.querySelectorAll('.diy-output-panel-right-portal'))stale.classList.remove('diy-output-panel-right-portal');recentBar.removeEventListener('scroll',onRecentBarScroll);recentBar.removeEventListener('wheel',onRecentBarWheel);if(recentRenderFrame)cancelAnimationFrame(recentRenderFrame);if(uiRefreshTimer!==null)clearTimeout(uiRefreshTimer);if(capacityRetryTimer!==null)clearInterval(capacityRetryTimer);if(capacityRetryScanTimer!==null)clearTimeout(capacityRetryScanTimer);capacityRetryObserver?.disconnect();closeRecentMenu();document.removeEventListener('pointerdown',recentMenuOutside,true);window.removeEventListener('keydown',recentMenuKey,true);window.removeEventListener('blur',closeRecentMenu);disposed=true;uiObserver.disconnect();if(typeof nativeUnsubscribe==='function')nativeUnsubscribe();spinCSS.remove();setEnabled(false);compactCSS.remove();settingsButton.onclick=null;historyCollapseButton.onclick=null;historyExpandButton.onclick=null;historyExpandButton.remove();document.getElementById('diy-enhancement-settings')?.remove();settingsVersionBadge=null;window.removeEventListener('resize',positionOpenMetrics);window.removeEventListener('resize',positionMoreMenu);metricsObserver.disconnect();document.querySelectorAll('.diy-turn-usage').forEach(n=>n.remove());metricsButton.remove();metricsDetails.remove();historyPanel.remove();historyContainer.remove();panel.remove();recentDock.remove();recentBar.remove();recentProjectsSection.remove();window[KEY]={version:VERSION,disposed:true};}};
   setEnabled(enabled);
 })();
 

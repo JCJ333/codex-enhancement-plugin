@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const readline = require('node:readline');
+const MAX_REMOTE_ROLLOUT_BYTES = 16 * 1024 * 1024;
 
 function createSession() {
   return {turns:new Map(), requests:new Map(), items:new Set(), activity:[], compactions:[], files:new Map(), model:null, active:null,
@@ -296,5 +297,42 @@ function getLedger(loadRows,cutoff) {
   }
   return ledger;
 }
-module.exports={createSession,collect,turn,snapshot,getLedger,unionMs};
+function readRemoteRolloutUsage(threadId, encoded) {
+  if (typeof encoded !== 'string' || encoded.length > Math.ceil(MAX_REMOTE_ROLLOUT_BYTES / 3) * 4) return null;
+  const buffer = Buffer.from(encoded, 'base64');
+  if (buffer.length > MAX_REMOTE_ROLLOUT_BYTES) return null;
+  const lines = buffer.toString('utf8').split('\n');
+  let meta;
+  try { meta = JSON.parse(lines.shift()); } catch { return null; }
+  if (meta?.type !== 'session_meta' || meta.payload?.id !== threadId) return null;
+  const session = createSession();
+  collect(session, meta);
+  let total = null, lastRequest = null;
+  const turnEvents = new Set(['task_started', 'task_complete', 'turn_aborted', 'token_count']);
+  for (const line of lines) {
+    if (!line || !/"type"\s*:\s*"(?:token_usage_record|event_msg|turn_context|compacted)"/.test(line.slice(0, 256))) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    const payload = event?.payload;
+    if (!payload || (payload.thread_id && payload.thread_id !== threadId)) continue;
+    if (event.type === 'token_usage_record') {
+      total = payload.thread_token_usage || total;
+      lastRequest = payload.usage || lastRequest;
+    } else if (event.type === 'event_msg') {
+      if (!turnEvents.has(payload.type)) continue;
+      if (payload.type === 'token_count' && payload.info) {
+        total = payload.info.total_token_usage || total;
+        lastRequest = payload.info.last_token_usage || lastRequest;
+      }
+    } else if (!['turn_context', 'compacted'].includes(event.type)) continue;
+    collect(session, event);
+  }
+  if (!total && !lastRequest && !session.requests.size) return null;
+  return {
+    total, lastRequest, contextWindow:session.window, model:session.model,
+    points:[...session.requests.values()], turns:[...session.turns.values()],
+    compactions:session.compactions, partial:!!meta.payload.history_base
+  };
+}
+module.exports={createSession,collect,turn,snapshot,getLedger,unionMs,readRemoteRolloutUsage,MAX_REMOTE_ROLLOUT_BYTES};
 

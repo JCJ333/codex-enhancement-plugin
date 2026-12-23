@@ -1,15 +1,23 @@
 ﻿[CmdletBinding()]
-param([switch]$CheckOnly)
+param(
+    [switch]$CheckOnly,
+    [string]$InstallDir = '',
+    [switch]$RestartInjector
+)
 
 $ErrorActionPreference = 'Stop'
-$packageVersion = '1.06'
+$packageVersion = '1.08'
 $bundleDir = $PSScriptRoot
-$installDir = Join-Path $bundleDir 'installed'
+$installDir = if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    Join-Path $bundleDir 'installed'
+} else {
+    [IO.Path]::GetFullPath($InstallDir)
+}
 $markerName = '.codex-enhancement-install'
 $markerPath = Join-Path $installDir $markerName
 $required = @(
     'pricing.cjs','pricing.json',
-    'CodexEnhancementPlugin.exe','Launcher.cs','sidebar-toggle.js','inject.cjs','README.md',
+    'CodexEnhancementPlugin.exe','Launcher.cs','sidebar-toggle.js','inject.cjs','updater.cjs','README.md',
     '卸载.ps1','卸载.cmd','dashboard-data.cjs','dashboard-ui.js','dashboard.css','package.json','Install-CodexEnhancementPlugin.ps1','安装.ps1','安装.cmd','verify-live-update.cjs'
 )
 
@@ -57,6 +65,9 @@ try {
     $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $bundleDir 'sidebar-toggle.js') -Raw -Encoding UTF8), "VERSION\s*=\s*'([^']+)'")
     if (-not $versionMatch.Success) { throw '无法读取侧栏脚本版本，拒绝安装。' }
     $scriptVersion = $versionMatch.Groups[1].Value
+    if ($scriptVersion -ne $packageVersion) {
+        throw "Package version $packageVersion does not match UI script version $scriptVersion."
+    }
 
     $nodeCandidates = @(
         (Get-Command node.exe -CommandType Application -All -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
@@ -91,18 +102,10 @@ try {
             throw "安装目录中已有其他文件：$installDir"
         }
     }
-    $oldScript = Join-Path $installDir 'sidebar-toggle.js'
     $oldInjector = Join-Path $installDir 'inject.cjs'
     $newScriptHash = Get-Sha256 (Join-Path $bundleDir 'sidebar-toggle.js')
     $newInjectorHash = Get-Sha256 (Join-Path $bundleDir 'inject.cjs')
-    $oldScriptHash = if (Test-Path -LiteralPath $oldScript) { Get-Sha256 $oldScript } else { '' }
     $oldInjectorHash = if (Test-Path -LiteralPath $oldInjector) { Get-Sha256 $oldInjector } else { '' }
-    if ($oldScriptHash -and $oldScriptHash -ne $newScriptHash) {
-        $oldVersionMatch = [regex]::Match((Get-Content -LiteralPath $oldScript -Raw -Encoding UTF8), "VERSION\s*=\s*'([^']+)'")
-        if ($oldVersionMatch.Success -and $oldVersionMatch.Groups[1].Value -eq $scriptVersion) {
-            throw "侧栏脚本内容变了但版本仍为 $scriptVersion；请递增 sidebar-toggle.js 的 VERSION 后再打包，避免热更新被旧页面忽略。"
-        }
-    }
     if ($CheckOnly) {
         Write-Output "CHECK_OK package=$packageVersion script=$scriptVersion codex=$($package.Version) node=$nodeVersion path=$installDir"
         exit 0
@@ -187,7 +190,7 @@ try {
         $shortcut.Save()
     }
 
-    $injectChanged = ($oldInjectorHash -and $oldInjectorHash -ne $newInjectorHash) -or ($changedNames -contains 'dashboard-data.cjs') -or ($changedNames -contains 'pricing.cjs') -or ($changedNames -contains 'pricing.json')
+    $injectChanged = $RestartInjector -or ($oldInjectorHash -and $oldInjectorHash -ne $newInjectorHash) -or ($changedNames -contains 'sidebar-toggle.js') -or ($changedNames -contains 'updater.cjs') -or ($changedNames -contains 'dashboard-data.cjs') -or ($changedNames -contains 'pricing.cjs') -or ($changedNames -contains 'pricing.json')
     if ($hotPorts.Count -gt 0) {
         if ($injectChanged) {
             foreach ($watcher in $watchers) { Stop-Process -Id $watcher.Id -Force -ErrorAction SilentlyContinue }
@@ -210,7 +213,7 @@ try {
         $liveDeadline = (Get-Date).AddSeconds(45)
         while (-not $live -and (Get-Date) -lt $liveDeadline) {
             foreach ($port in $hotPorts) {
-                $probeOutput = & $nodePath (Join-Path $bundleDir 'verify-live-update.cjs') $port $scriptVersion
+                $probeOutput = & $nodePath (Join-Path $bundleDir 'verify-live-update.cjs') $port $scriptVersion $newScriptHash
                 if ($LASTEXITCODE -eq 0 -and ($probeOutput -join '') -match 'LIVE_OK') { $live = $true; break }
             }
             if (-not $live) { Start-Sleep -Milliseconds 500 }
