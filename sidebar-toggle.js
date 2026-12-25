@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='1.08', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='1.081', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
   const BUILD = /* embedded build */ '';
   const REMOTE_ROLLOUT_LIMIT = /* remote rollout limit */ 16777216;
   const metricsPositionKey = 'diy-thread-metrics-position';
@@ -970,9 +970,12 @@
 
   function remoteHistoryItems(chat, turns) {
     const items = [];
+    const seenMessages = new Set();
     for (const turn of turns) {
       for (const message of turn.items || []) {
         if (message?.type === 'userMessage' && message.id) {
+          if(seenMessages.has(message.id))continue;
+          seenMessages.add(message.id);
           const content = Array.isArray(message.content) ? message.content : [];
           const text = content.filter(part=>part.type === 'text').map(part=>part.text).filter(Boolean).join('\n').trim();
           const files = content.flatMap(part=>{
@@ -1006,9 +1009,6 @@
           pages.push(page.data);
           cursor = page.nextCursor;
           if (!cursor) return pages.flat().reverse();
-          const oldest = page.data.at(-1)?.id;
-          const overlap = oldest ? knownTurns.findIndex(turn=>turn.id === oldest) : -1;
-          if (overlap >= 0) return knownTurns.slice(0,overlap).concat(pages.flat().reverse());
           if (cursor && cursors.has(cursor)) throw new Error('Repeated turn cursor');
           if (cursor) cursors.add(cursor);
         } while (cursor);

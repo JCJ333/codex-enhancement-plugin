@@ -90,6 +90,24 @@ const activeHistoryByTarget=new Map();
 const remoteUsageByTarget=new Map();
 const conversationHistoryCache=new Map();
 const USER_THREAD_FILTER="agent_role IS NULL AND (thread_source = 'user' OR (thread_source IS NULL AND COALESCE(source,'') NOT LIKE '%\"subagent\"%'))";
+const HISTORY_CHECKPOINT_BYTES=4096;
+function conversationCacheNeedsReset(fd,stat,cached) {
+  if(!cached || stat.size<cached.size)return true;
+  if(!Number.isSafeInteger(cached.checkpointOffset)||typeof cached.checkpointHash!=='string')return false;
+  const length=Math.min(HISTORY_CHECKPOINT_BYTES,Math.max(0,cached.size-cached.checkpointOffset));
+  if(!length)return false;
+  const buffer=Buffer.alloc(length);
+  fs.readSync(fd,buffer,0,length,cached.checkpointOffset);
+  return crypto.createHash('sha1').update(buffer).digest('hex')!==cached.checkpointHash;
+}
+function updateConversationCheckpoint(fd,stat,cached) {
+  const offset=Math.max(0,stat.size-HISTORY_CHECKPOINT_BYTES);
+  const length=Math.min(HISTORY_CHECKPOINT_BYTES,Math.max(0,stat.size-offset));
+  const buffer=Buffer.alloc(length);
+  if(length)fs.readSync(fd,buffer,0,length,offset);
+  cached.checkpointOffset=offset;
+  cached.checkpointHash=crypto.createHash('sha1').update(buffer).digest('hex');
+}
 function collectThreadMetrics(metrics, entry) {
   const payload = entry.payload;
   if (!payload) return;
@@ -184,8 +202,10 @@ function* historyEntries(lines, db, cached) {
 }
 function readConversationHistory(file,task,db){
   let stat;try{stat=fs.statSync(file);}catch{return [];}
-  let cached=conversationHistoryCache.get(file),start;
-  if(!cached||stat.size<cached.size){start=0;cached={size:start,remainder:'',items:[],metrics:{},active:null,count:0,lastUsed:Date.now()};}
+  let cached=conversationHistoryCache.get(file),start,reset=false;
+  if(cached){try{const checkpointFd=fs.openSync(file,'r');reset=conversationCacheNeedsReset(checkpointFd,stat,cached);fs.closeSync(checkpointFd);}catch{reset=true;}}
+  if(!cached||reset||stat.size<cached.size){start=0;cached={size:start,remainder:'',items:[],metrics:{},active:null,count:0,lastUsed:Date.now(),messageIds:new Set()};}
+  else if(!cached.messageIds)cached.messageIds=new Set(cached.items.map(item=>item.nativeMessageId).filter(Boolean));
   else start=cached.size;
   if(stat.size>start){
     let fd;try{fd=fs.openSync(file,'r');const length=stat.size-start,buffer=Buffer.alloc(length);fs.readSync(fd,buffer,0,length,start);let chunk=buffer.toString('utf8');const lines=(cached.remainder+chunk).split('\n');cached.remainder=lines.pop()||'';
@@ -215,6 +235,8 @@ function readConversationHistory(file,task,db){
           cached.pendingUser = null;
           const user = visibleUser;
           if (!user) continue;
+          if(payload.id&&cached.messageIds.has(payload.id))continue;
+          if(payload.id)cached.messageIds.add(payload.id);
           if (cached.dashboard.active) dashboard.turn(cached.dashboard,cached.dashboard.active).question = cached.count;
           const turn = {id:payload.id || entry.timestamp+'-'+cached.count, user:user.slice(0,50000), assistant:'', task,
             time:Date.parse(entry.timestamp) || Date.now(), sequence:cached.count++,
@@ -229,6 +251,7 @@ function readConversationHistory(file,task,db){
       cached.size=stat.size;cached.lastUsed=Date.now();
     }catch{}finally{if(fd!==undefined)fs.closeSync(fd);}
   }
+  try{const checkpointFd=fs.openSync(file,'r');updateConversationCheckpoint(checkpointFd,stat,cached);fs.closeSync(checkpointFd);}catch{}
   cached.lastUsed=Date.now();conversationHistoryCache.set(file,cached);return cached.items;
 }
 function configuredWindow() {

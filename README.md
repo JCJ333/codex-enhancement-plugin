@@ -2,7 +2,7 @@
 
 在 Windows 版 Codex 中，点一下右侧历史卡片就能回到原提问。输入框下方可以切换会话，标题栏可以查看上下文占用、输出速度、累计 Token 和当前会话参考费用。
 
-当前源码、安装包和界面脚本版本为 **1.08**。
+当前源码、安装包和界面脚本版本为 **1.081**。
 
 **[下载 Windows 安装包](https://github.com/JCJ333/codex-enhancement-plugin/releases/latest/download/Codex-Enhancement-Plugin-Windows.zip)** · [查看发布页](https://github.com/JCJ333/codex-enhancement-plugin/releases/latest)
 
@@ -141,4 +141,3 @@ Get-Content '.\installed\launcher-check.log'
 | `pricing.json`、`pricing.cjs` | 参考单价、汇率、别名、分时规则和后台同步 |
 
 本项目由社区独立维护，与 OpenAI 无隶属关系。
-
