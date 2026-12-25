@@ -89,10 +89,15 @@ function notifyReady() {
 const activeHistoryByTarget=new Map();
 const remoteUsageByTarget=new Map();
 const conversationHistoryCache=new Map();
+const conversationAncestorPathCache=new Map();
+const snapshotCacheByThread=new Map();
+const HISTORY_PANEL_LIMIT=120;
+const SNAPSHOT_CACHE_MS=3500;
 const USER_THREAD_FILTER="agent_role IS NULL AND (thread_source = 'user' OR (thread_source IS NULL AND COALESCE(source,'') NOT LIKE '%\"subagent\"%'))";
 const HISTORY_CHECKPOINT_BYTES=4096;
 function conversationCacheNeedsReset(fd,stat,cached) {
   if(!cached || stat.size<cached.size)return true;
+  if(stat.size===cached.size && Number.isFinite(cached.mtimeMs) && stat.mtimeMs!==cached.mtimeMs)return true;
   if(!Number.isSafeInteger(cached.checkpointOffset)||typeof cached.checkpointHash!=='string')return false;
   const length=Math.min(HISTORY_CHECKPOINT_BYTES,Math.max(0,cached.size-cached.checkpointOffset));
   if(!length)return false;
@@ -144,18 +149,54 @@ function messageText(entry,role){
   if(role==='user'&&/^(<environment_context>|<external_codex_apps_open_page>|<permissions instructions>|<collaboration_mode>|<apps_instructions>|<plugins_instructions>|<skills_instructions>|<app-context>|# AGENTS\.md instructions|Another language model started)/i.test(text))return '';
   return text;
 }
+function findRolloutBySuffix(directory,threadId) {
+  if(!directory||!threadId)return null;
+  try {
+    for(const entry of fs.readdirSync(directory,{withFileTypes:true})) {
+      if(entry.isFile() && (entry.name.endsWith('_'+threadId+'.jsonl') || entry.name.endsWith('-'+threadId+'.jsonl')))
+        return path.join(directory,entry.name);
+    }
+  } catch {}
+  return null;
+}
+function findAncestorRollout(db,threadId,hintFile) {
+  if(!threadId)return null;
+  if(conversationAncestorPathCache.has(threadId))return conversationAncestorPathCache.get(threadId);
+  try {
+    const row=db?.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(threadId);
+    if(row?.rollout_path) { conversationAncestorPathCache.set(threadId,row.rollout_path); return row.rollout_path; }
+  } catch {}
+  const hintDirectory=hintFile?path.dirname(hintFile):null;
+  let found=findRolloutBySuffix(hintDirectory,threadId);
+  if(!found && hintDirectory) {
+    const sessionsRoot=path.resolve(hintDirectory,'..','..','..');
+    const pending=[[sessionsRoot,0]];
+    let visited=0;
+    while(pending.length && visited<4000 && !found) {
+      const [directory,depth]=pending.shift();
+      let entries=[];try{entries=fs.readdirSync(directory,{withFileTypes:true});}catch{continue;}
+      visited+=entries.length;
+      for(const entry of entries) {
+        if(entry.isFile() && (entry.name.endsWith('_'+threadId+'.jsonl') || entry.name.endsWith('-'+threadId+'.jsonl'))){found=path.join(directory,entry.name);break;}
+        if(entry.isDirectory() && depth<3)pending.push([path.join(directory,entry.name),depth+1]);
+      }
+    }
+  }
+  conversationAncestorPathCache.set(threadId,found||null);
+  return found;
+}
 // A paginated fork stores only its own events. Replay the frozen prefix of
 // each parent once, before processing this file's first session_meta.
-function* inheritedHistory(db, base, seen, end = Infinity) {
-  if (!db || !base?.thread_id || seen.has(base.thread_id)) return;
+function* inheritedHistory(db, base, seen, end = Infinity, hintFile = null) {
+  if (!base?.thread_id || seen.has(base.thread_id)) return;
   const limit = Math.min(end, base.end_ordinal_exclusive);
   if (!Number.isSafeInteger(limit) || limit <= 0) return;
   seen.add(base.thread_id);
   let fd;
   try {
-    const row = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(base.thread_id);
-    if (!row?.rollout_path) return;
-    fd = fs.openSync(row.rollout_path, 'r');
+    const rolloutPath=findAncestorRollout(db,base.thread_id,hintFile);
+    if (!rolloutPath) return;
+    fd = fs.openSync(rolloutPath, 'r');
     const size = fs.fstatSync(fd).size;
     const offset = base.end_byte_offset;
     const stop = Number.isSafeInteger(offset) && offset > 0 ? Math.min(offset, size) : size;
@@ -173,8 +214,10 @@ function* inheritedHistory(db, base, seen, end = Infinity) {
         try { entry = JSON.parse(line); } catch { continue; }
         if (first) {
           first = false;
-          if (entry.type !== 'session_meta' || entry.payload?.id !== base.thread_id) return;
-          yield* inheritedHistory(db, entry.payload.history_base, seen, limit);
+          const namedForBase=path.basename(rolloutPath).endsWith('_'+base.thread_id+'.jsonl')
+            || path.basename(rolloutPath).endsWith('-'+base.thread_id+'.jsonl');
+          if (entry.type !== 'session_meta' || (entry.payload?.id !== base.thread_id && !namedForBase)) return;
+          yield* inheritedHistory(db, entry.payload.history_base, seen, limit, rolloutPath);
         }
         if (!Number.isSafeInteger(entry.ordinal) || entry.ordinal >= limit) return;
         yield entry;
@@ -187,14 +230,14 @@ function* inheritedHistory(db, base, seen, end = Infinity) {
     if (fd !== undefined) fs.closeSync(fd);
   }
 }
-function* historyEntries(lines, db, cached) {
+function* historyEntries(lines, db, cached, hintFile) {
   for (const line of lines) {
     let entry;
     try { entry = JSON.parse(line); } catch { continue; }
     if (!cached.started) {
       cached.started = true;
       if (entry.type === 'session_meta' && entry.payload?.history_base) {
-        yield* inheritedHistory(db, entry.payload.history_base, new Set([entry.payload.id]));
+        yield* inheritedHistory(db, entry.payload.history_base, new Set([entry.payload.id]), Infinity, hintFile);
       }
     }
     yield entry;
@@ -204,12 +247,12 @@ function readConversationHistory(file,task,db){
   let stat;try{stat=fs.statSync(file);}catch{return [];}
   let cached=conversationHistoryCache.get(file),start,reset=false;
   if(cached){try{const checkpointFd=fs.openSync(file,'r');reset=conversationCacheNeedsReset(checkpointFd,stat,cached);fs.closeSync(checkpointFd);}catch{reset=true;}}
-  if(!cached||reset||stat.size<cached.size){start=0;cached={size:start,remainder:'',items:[],metrics:{},active:null,count:0,lastUsed:Date.now(),messageIds:new Set()};}
+  if(!cached||reset||stat.size<cached.size){start=0;cached={size:start,mtimeMs:stat.mtimeMs,remainder:'',items:[],metrics:{},active:null,count:0,lastUsed:Date.now(),messageIds:new Set()};}
   else if(!cached.messageIds)cached.messageIds=new Set(cached.items.map(item=>item.nativeMessageId).filter(Boolean));
   else start=cached.size;
   if(stat.size>start){
     let fd;try{fd=fs.openSync(file,'r');const length=stat.size-start,buffer=Buffer.alloc(length);fs.readSync(fd,buffer,0,length,start);let chunk=buffer.toString('utf8');const lines=(cached.remainder+chunk).split('\n');cached.remainder=lines.pop()||'';
-      for (const entry of historyEntries(lines, db, cached)) {
+      for (const entry of historyEntries(lines, db, cached, file)) {
         collectThreadMetrics(cached.metrics,entry);
         cached.dashboard ||= dashboard.createSession();
         const visibleUser=messageText(entry,'user');
@@ -248,11 +291,13 @@ function readConversationHistory(file,task,db){
         }
         const assistant=messageText(entry,'assistant');if(assistant&&cached.active){cached.active.assistant=(cached.active.assistant?cached.active.assistant+'\n\n':'')+assistant;cached.active.assistant=cached.active.assistant.slice(0,100000);}
       }
-      cached.size=stat.size;cached.lastUsed=Date.now();
+      cached.size=stat.size;cached.mtimeMs=stat.mtimeMs;cached.lastUsed=Date.now();
     }catch{}finally{if(fd!==undefined)fs.closeSync(fd);}
   }
   try{const checkpointFd=fs.openSync(file,'r');updateConversationCheckpoint(checkpointFd,stat,cached);fs.closeSync(checkpointFd);}catch{}
-  cached.lastUsed=Date.now();conversationHistoryCache.set(file,cached);return cached.items;
+  cached.lastUsed=Date.now();
+  cached.revision=String(cached.size)+':'+String(cached.mtimeMs);
+  conversationHistoryCache.set(file,cached);return cached.items;
 }
 function configuredWindow() {
   try {
@@ -273,20 +318,33 @@ function inputHistorySnapshot(db,threadId,resolveProject,projectless){
   if(!threadId)return {};
   const active=db.prepare(`SELECT id,cwd,project_id FROM threads WHERE id = ? AND archived = 0 AND ${USER_THREAD_FILTER} LIMIT 1`).get(threadId);if(!active)return {};
   const activeProject=resolveProject(active),row=db.prepare(`SELECT id,name,title,cwd,project_id,rollout_path,COALESCE(updated_at_ms,updated_at * 1000) AS time FROM threads WHERE id = ? AND archived = 0 AND ${USER_THREAD_FILTER} AND rollout_path IS NOT NULL LIMIT 1`).get(threadId);if(!row?.rollout_path)return {};
+  const cached=conversationHistoryCache.get(row.rollout_path);
   const turns=readConversationHistory(row.rollout_path,row.name||row.title||'未命名会话',db).filter(turn=>turn&&typeof turn.user==='string'&&turn.user.trim());
-  const items=turns.map((turn,index)=>({id:threadId+':turn:'+index,title:'第 '+(index+1)+' 条提问',project:activeProject?.name||'未分类',
-    nativeMessageId:turn.nativeMessageId,nativeTurnId:turn.nativeTurnId,
-    current:false,time:turn.time,user:turn.user||'',assistant:turn.assistant||'',text:'你：\n'+(turn.user||'')+(turn.assistant?'\n\nCodex：\n'+turn.assistant:'')}));
+  const revision=cached?.revision||String(turns.length);
+  let items=cached?.snapshotItems;
+  if(cached?.snapshotRevision!==revision||!items){
+    const start=Math.max(0,turns.length-HISTORY_PANEL_LIMIT);
+    items=turns.slice(start).map((turn,index)=>({id:threadId+':turn:'+ (start+index),title:'第 '+(start+index+1)+' 条提问',project:activeProject?.name||'未分类',
+      nativeMessageId:turn.nativeMessageId,nativeTurnId:turn.nativeTurnId,
+      current:false,time:turn.time,user:turn.user||'',assistant:turn.assistant||'',text:'你：\n'+(turn.user||'')+(turn.assistant?'\n\nCodex：\n'+turn.assistant:'')}));
+    if(cached){cached.snapshotRevision=revision;cached.snapshotItems=items;}
+  }
   if(conversationHistoryCache.size>100){const retained=[...conversationHistoryCache].sort((a,b)=>(b[1].lastUsed||0)-(a[1].lastUsed||0)).slice(0,100);conversationHistoryCache.clear();for(const [file,value]of retained)conversationHistoryCache.set(file,value);}
   const m = conversationHistoryCache.get(row.rollout_path)?.metrics;
   const session=conversationHistoryCache.get(row.rollout_path)?.dashboard;
-  const board=session?dashboard.snapshot(session):null;
+  let board=cached?.dashboardSnapshot;
+  if(session&&(!cached||cached.dashboardRevision!==revision)){
+    board=dashboard.snapshot(session);
+    if(cached){cached.dashboardRevision=revision;cached.dashboardSnapshot=board;}
+  }
   if(board){
     try {board.agents=db.prepare('SELECT t.agent_nickname AS name,t.agent_role AS role,e.status,t.created_at AS started,t.updated_at AS updated FROM thread_spawn_edges e JOIN threads t ON t.id=e.child_thread_id WHERE e.parent_thread_id=? ORDER BY t.created_at').all(threadId);} catch {board.agents=[];}
   }
   return {inputHistory:items, metrics:m ? {total:m.total, lastRequest:m.lastRequest, contextWindow:session?.window||configuredWindow(), previous:m.previous,board} : null};
 }
 function timeSnapshot(historyThreadId) {
+  const now=Date.now(),cached=snapshotCacheByThread.get(historyThreadId||'__none');
+  if(cached&&now-cached.time<SNAPSHOT_CACHE_MS)return cached.value;
   const file = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'state_5.sqlite');
   let db;
   try {
@@ -312,7 +370,9 @@ function timeSnapshot(historyThreadId) {
       const files=()=>db.prepare('SELECT id,cwd,project_id,rollout_path FROM threads WHERE updated_at>=? AND rollout_path IS NOT NULL AND '+USER_THREAD_FILTER+' ORDER BY updated_at DESC').all(Math.floor(+cutoff/1000));
       history.metrics.ledger=dashboard.getLedger(()=>files().map(row=>({...row,project:resolveProject(row)?.name||row.cwd?.split(/[\\\\/]/).pop()||'未分类'})),+cutoff);
     }
-    return {ready:true,projects:catalog,times:Object.fromEntries(rows.map(row=>['local:'+row.id,Number(row.time)])),recent,recentProjects,...history};
+    const value={ready:true,projects:catalog,times:Object.fromEntries(rows.map(row=>['local:'+row.id,Number(row.time)])),recent,recentProjects,...history};
+    snapshotCacheByThread.set(historyThreadId||'__none',{time:now,value});
+    return value;
   }catch{return {ready:false,projects:[],times:{},recent:[],recentProjects:[],inputHistory:[]};}finally{db?.close();}
 }
 const logPath = path.join(__dirname, 'probe.log');
@@ -330,7 +390,7 @@ async function evaluate(url,targetId) {
   const rawSource = fs.readFileSync(path.join(__dirname, 'sidebar-toggle.js'), 'utf8');
   const build = crypto.createHash('sha256').update(rawSource).digest('hex');
   const source = rawSource.replace('/* embedded build */ \'\'',JSON.stringify(build))
-    .replace('/* remote rollout limit */ 16777216', String(dashboard.MAX_REMOTE_ROLLOUT_BYTES))
+    .replace(/\/\* remote rollout limit \*\/ \d+/, String(dashboard.MAX_REMOTE_ROLLOUT_BYTES))
     .replace('/* embedded dashboard */ null',()=>fs.readFileSync(path.join(__dirname,'dashboard-ui.js'),'utf8').trim()).replace('/* dashboard styles */',()=>fs.readFileSync(path.join(__dirname,'dashboard.css'),'utf8'));
   const historyThreadId = activeHistoryByTarget.get(targetId) || null;
   const snapshot = timeSnapshot(historyThreadId);

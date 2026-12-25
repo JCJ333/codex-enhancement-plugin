@@ -6,7 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$packageVersion = '1.081'
+$packageVersion = '1.086'
 $bundleDir = $PSScriptRoot
 $installDir = if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     Join-Path $bundleDir 'installed'

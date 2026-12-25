@@ -44,15 +44,56 @@
     }catch{}
     return new Map();
   }
+  function modelKey(value){
+    if(typeof value!=='string')return '';
+    let key=value.normalize('NFKC').trim().toLowerCase();
+    if(!key)return '';
+    // Magpie and other relays may add a route prefix, provider label, or
+    // display-only suffix. Keep the model id itself and discard those parts.
+    key=key.replace(/\s+via\s+[^·|()[\]@]+$/i,'');
+    key=key.replace(/\s*[·•|]\s*.*$/,'');
+    key=key.replace(/\s*\((?:via\s+)?[^)]*\)\s*$/i,'');
+    key=key.replace(/\s*\[[^\]]*\]\s*$/,'');
+    key=key.replace(/^(?:(?:auto|relay|router|route|magpie|group)\/)+/,'');
+    key=key.split('/').at(-1);
+    key=key.replace(/@(?:\d+(?:\.\d+)?[km]|\d{6,})$/i,'');
+    key=key.replace(/[-_:](?:\d{6,}|\d+(?:\.\d+)?[km])$/i,'');
+    key=key.replace(/[^a-z0-9.]+/g,'-').replace(/^-+|-+$/g,'');
+    return key;
+  }
   function resolveRate(model,table,custom,aliases){
-    const fixed=custom.get(model);
-    if(Array.isArray(fixed) && fixed.length===3 && fixed.every(n=>Number.isFinite(n)&&n>=0)){
-      return {fixed:true,rate:{input:fixed[0],cachedInput:fixed[1],output:fixed[2]}};
+    const key=modelKey(model);
+    for(const candidate of [model,key]){
+      const fixed=custom.get(candidate);
+      if(Array.isArray(fixed) && fixed.length===3 && fixed.every(n=>Number.isFinite(n)&&n>=0)){
+        return {fixed:true,rate:{input:fixed[0],cachedInput:fixed[1],output:fixed[2]}};
+      }
     }
     if(!table||!model)return {};
-    const key=model.trim().toLowerCase().split('/').at(-1);
-    const target=aliases.get(model) || (Object.hasOwn(table.aliases,key)?table.aliases[key]:key);
-    return Object.hasOwn(table.models,target)?{target,rate:table.models[target]}:{};
+    const original=model.trim().toLowerCase();
+    const candidates=[original,key].filter((value,index,list)=>value&&list.indexOf(value)===index);
+    for(const candidate of candidates){
+      const mapped=aliases.get(candidate) || table.aliases?.[candidate] || candidate;
+      if(Object.hasOwn(table.models,mapped))return {target:mapped,rate:table.models[mapped]};
+    }
+    // A few relay UIs omit the provider prefix from a display name, such as
+    // “6.2 Sol · ACELab”. Only accept this when the remaining model key is an
+    // exact suffix of one known pricing key, preserving strict matching.
+    if(key){
+      const matches=Object.keys(table.models).filter(target=>target.replace(/^gpt-/,'')===key);
+      if(matches.length===1)return {target:matches[0],rate:table.models[matches[0]]};
+    }
+    // Last-resort relay matching. A provider may append or prepend a short
+    // label without using a slash or bullet. Match only whole hyphen-delimited
+    // model segments and prefer the longest known model name.
+    const rough=key.replace(/[^a-z0-9.]+/g,'-').replace(/^-+|-+$/g,'');
+    const roughMatches=Object.keys(table.models).filter(target=>{
+      const candidate=target.replace(/[^a-z0-9.]+/g,'-');
+      return rough===candidate || rough.startsWith(candidate+'-') || rough.endsWith('-'+candidate)
+        || rough.includes('-'+candidate+'-');
+    }).sort((a,b)=>b.length-a.length);
+    if(roughMatches.length)return {target:roughMatches[0],rate:table.models[roughMatches[0]]};
+    return {};
   }
   function isOffPeak(time,table){
     const local=new Date(time+8*3600000);

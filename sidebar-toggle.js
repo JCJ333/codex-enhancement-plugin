@@ -1,7 +1,8 @@
 (() => {
   'use strict';
   if (window.top !== window || /avatar-overlay|quick-chat|prewarm/.test(location.href)) return;
-  const KEY='__sidebarToggleProbe', VERSION='1.081', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  const KEY='__sidebarToggleProbe', VERSION='1.086', STORAGE='diy-sidebar-enhancement-v2', UI_LANGUAGE_KEY='diy-sidebar-ui-language';
+  // Build marker: refresh pricing matcher when dashboard-ui.js changes within a version.
   const BUILD = /* embedded build */ '';
   const REMOTE_ROLLOUT_LIMIT = /* remote rollout limit */ 16777216;
   const metricsPositionKey = 'diy-thread-metrics-position';
@@ -623,7 +624,7 @@
   let metricsSignature = '';
   function renderThreadMetrics() {
     const {key:threadId, metrics:m, items} = currentConversationData();
-    const signature = JSON.stringify([threadId, m, uiLanguage, items.length,window.__diyPricing]);
+    const signature = [threadId,uiLanguage,items.length,m?.revision,m?.lastRequest?.total_tokens,m?.total?.total_tokens,m?.contextWindow,m?.previous?.output,m?.previous?.durationMs,m?.board?.points?.length,window.__diyPricing?.status,window.__diyPricing?.table?.version].join('|');
     if (signature === metricsSignature) return;
     metricsSignature = signature;
     dashboardView?.update(m,items,threadId,window.__diyPricing);
@@ -735,7 +736,8 @@
     const remote = activeRemoteChat();
     if (remote) {
       const state = remoteConversation?.key === remote.key ? remoteConversation : null;
-      return {key:remote.key, ready:state?.ready, failed:state?.failed, items:state?.items || emptyHistory, metrics:state?.metrics || null};
+      return {key:remote.key, ready:state?.ready, failed:state?.failed, items:state?.items || emptyHistory,
+        metrics:state?.metrics || null, metadataOnly:state?.metadataOnly};
     }
     const key = selectedThreadId();
     const ready = key && key === window.__diyInputHistoryThreadId;
@@ -852,6 +854,12 @@
     if(Number.isFinite(value))return value>1e12?value:value*1000;
     if(typeof value==='string'){const n=Date.parse(value);if(Number.isFinite(n))return n;}
     return null;
+  }
+  function remoteRequest(client,method,params,timeout=8000) {
+    let timer;
+    const request=Promise.resolve().then(()=>client.sendRequest(method,params));
+    const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(method+' timed out')),timeout);});
+    return Promise.race([request,deadline]).finally(()=>clearTimeout(timer));
   }
   function remoteItemPhase(type) {
     if(type==='contextCompaction')return ['compaction','上下文压缩'];
@@ -979,7 +987,7 @@
           const content = Array.isArray(message.content) ? message.content : [];
           const text = content.filter(part=>part.type === 'text').map(part=>part.text).filter(Boolean).join('\n').trim();
           const files = content.flatMap(part=>{
-            if (part.type === 'localImage') return [String(part.path || 'image.png').split(/[\\/]/).pop()];
+            if (part.type === 'localImage' || part.type === 'local_image') return [String(part.path || 'image.png').split(/[\\/]/).pop()];
             if (part.type === 'image') return ['image.png'];
             return [];
           });
@@ -997,61 +1005,204 @@
     return items;
   }
 
-  async function readRemoteTurns(client,threadId,knownTurns,current) {
+  async function readRemoteTurnPages(client,threadId,current,itemsView='notLoaded') {
+    const pages = [], cursors = new Set();
+    let cursor;
+    do {
+      if (!current()) return null;
+      const page = await remoteRequest(client,'thread/turns/list',
+        {threadId,cursor,limit:itemsView==='notLoaded'?64:8,itemsView,sortDirection:'desc'});
+      if (!current()) return null;
+      if (!Array.isArray(page?.data)) throw new Error('Missing turn page');
+      pages.push(page.data);
+      cursor = page.nextCursor;
+      if (cursors.has(cursor)) throw new Error('Repeated turn cursor');
+      cursors.add(cursor);
+    } while (cursor);
+    return pages.flat().reverse();
+  }
+  async function readRemoteTurns(client,threadId,state,current,onMetadata) {
     if (client.supportsPaginatedThreadHistory?.()) {
-      const pages = [], cursors = new Set();
-      let cursor;
       try {
-        do {
-          const page = await client.sendRequest('thread/turns/list', {threadId,cursor,limit:32,itemsView:'full',sortDirection:'desc'});
-          if (!current()) return null;
-          if (!Array.isArray(page?.data)) throw new Error('Missing turn page');
-          pages.push(page.data);
-          cursor = page.nextCursor;
-          if (!cursor) return pages.flat().reverse();
-          if (cursor && cursors.has(cursor)) throw new Error('Repeated turn cursor');
-          if (cursor) cursors.add(cursor);
-        } while (cursor);
+        const metadata=await readRemoteTurnPages(client,threadId,current,'notLoaded');
+        if (!metadata) return null;
+        onMetadata(metadata);
+        const canLoadFull=state.rolloutSize ? state.rolloutSize<=REMOTE_ROLLOUT_LIMIT : metadata.length<=24;
+        if (canLoadFull && Date.now()>=(state.nextFullHistory||0)) {
+          try {
+            const hydrated=await readRemoteTurnPages(client,threadId,current,'full');
+            if (hydrated?.length) return hydrated;
+          } catch { state.nextFullHistory=Date.now()+120000; }
+        }
+        return metadata;
       } catch { /* Older hosts can still provide full turns via thread/read. */ }
     }
     if (!current()) return null;
-    const result = await client.sendRequest('thread/read', {threadId,includeTurns:true});
+    const result=await remoteRequest(client,'thread/read',{threadId,includeTurns:true},7000);
     if (!Array.isArray(result?.thread?.turns)) throw new Error('Missing remote history');
     return result.thread.turns;
   }
 
+  function remoteRolloutPath(thread,threadId) {
+    if (thread?.id!==threadId || typeof thread.path!=='string') return null;
+    const path=thread.path, parts=path.replaceAll('\\','/').split('/'), name=parts.pop();
+    if (!/^(?:\/|[a-z]:[\\/])/i.test(path) || parts.includes('..') || parts.includes('.')
+      || !parts.some(part=>part==='sessions'||part==='archived_sessions') || !name.startsWith('rollout-')) return null;
+    return name.endsWith('-'+threadId+'.jsonl') || name.endsWith('_'+threadId+'.jsonl') ? path : null;
+  }
+
+  // Emit the usage stream first, then a bounded set of actual user-message events.
+  const remoteUsageFilter=String.raw`
+    BEGIN { first=0; count=0 }
+    NR==1 { print; next }
+    {
+      prefix=substr($0,1,512)
+      payload=match(prefix,/"payload"[[:space:]]*:[[:space:]]*[{]/)
+      if (!payload) next
+      header=substr(prefix,1,payload-1)
+      body=substr(prefix,payload+RLENGTH)
+      if (header ~ /"type"[[:space:]]*:[[:space:]]*"turn_context"/ ||
+          (header ~ /"type"[[:space:]]*:[[:space:]]*"event_msg"/ &&
+           body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"task_started"/)) {
+        if (match(body,/"turn_id"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+          turn=substr(body,RSTART,RLENGTH)
+          sub(/^[^:]+:[[:space:]]*"/,"",turn)
+          sub(/"$/,"",turn)
+        }
+      }
+      if (header ~ /"type"[[:space:]]*:[[:space:]]*"(token_usage_record|turn_context)"/ ||
+          (header ~ /"type"[[:space:]]*:[[:space:]]*"event_msg"/ &&
+           body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"(task_started|task_complete|turn_aborted|token_count)"/)) print
+      else if (header ~ /"type"[[:space:]]*:[[:space:]]*"compacted"/) print header "\"payload\":{}}"
+      else if (length($0)<=32768 && ((header ~ /"type"[[:space:]]*:[[:space:]]*"event_msg"/ &&
+               (body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"user_message"/ ||
+                (body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"item_completed"/ &&
+                 body ~ /"item"[[:space:]]*:[[:space:]]*[{][[:space:]]*"type"[[:space:]]*:[[:space:]]*"UserMessage"/))) ||
+               (turn && header ~ /"type"[[:space:]]*:[[:space:]]*"response_item"/ &&
+                body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"message"/ &&
+                body ~ /"role"[[:space:]]*:[[:space:]]*"user"/))) {
+        record=turn "\t" $0
+        questions[count++]=record
+        bytes+=length(record)+1
+        while (count-first>240 || bytes>4194304) {
+          bytes-=length(questions[first])+1
+          delete questions[first++]
+        }
+      }
+      if (header ~ /"type"[[:space:]]*:[[:space:]]*"event_msg"/ &&
+          body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"(task_complete|turn_aborted)"/) turn=""
+    }
+    END {
+      print "CODEX_USAGE_COMPLETE"
+      for (i=first+0;i<count;i++) print questions[i]
+      print "CODEX_HISTORY_COMPLETE"
+    }
+  `;
+  async function readLargeRemoteRollout(client,path) {
+    if (!path.startsWith('/')) return null;
+    const result=await remoteRequest(client,'command/exec',{
+      command:['awk',remoteUsageFilter,path],
+      env:{LC_ALL:'C'},
+      sandboxPolicy:{type:'readOnly'},
+      timeoutMs:12000,
+      outputBytesCap:12*1024*1024
+    },15000);
+    const separator='\nCODEX_USAGE_COMPLETE\n', complete='CODEX_HISTORY_COMPLETE\n';
+    const end=result?.stdout?.indexOf?.(separator)??-1;
+    if (result?.exitCode!==0 || end<0) return null;
+    const usage=result.stdout.slice(0,end);
+    const history=result.stdout.endsWith(complete)
+      ? result.stdout.slice(end+separator.length,-complete.length) : null;
+    const bytes=new TextEncoder().encode(usage);
+    if (bytes.length>REMOTE_ROLLOUT_LIMIT) return null;
+    let binary='';
+    for (let offset=0;offset<bytes.length;offset+=32768) {
+      binary+=String.fromCharCode(...bytes.subarray(offset,offset+32768));
+    }
+    let owner;
+    try { owner=JSON.parse(usage.split('\n',1)[0]); } catch {}
+    return {encoded:btoa(binary),history,owner:owner?.type==='session_meta'?owner.payload?.id:null};
+  }
+  function remoteUserHistoryFromOutput(chat,history,turns) {
+    const visibleTurns=turns && new Set(turns.map(turn=>turn.id));
+    const nativeTurns=new Set(), legacyTurns=new Set(), rows=[];
+    for (const line of history.split('\n')) {
+      const separator=line.indexOf('\t');
+      let entry;
+      try { entry=JSON.parse(line.slice(separator+1)); } catch { continue; }
+      const event=entry?.payload, turnId=event?.turn_id||line.slice(0,Math.max(0,separator));
+      if (!event || (event.thread_id && event.thread_id!==chat.threadId)
+          || (turnId && visibleTurns && !visibleTurns.has(turnId))) continue;
+      if (entry.type==='event_msg' && event.type==='item_completed' && event.item?.type==='UserMessage' && event.item.id && turnId) {
+        nativeTurns.add(turnId);
+        rows.push({id:turnId,startedAt:entry.timestamp,items:[{...event.item,type:'userMessage'}]});
+      } else if (entry.type==='event_msg' && event.type==='user_message' && typeof event.message==='string') {
+        const content=[{type:'text',text:event.message}];
+        if (Array.isArray(event.local_images)) for (const path of event.local_images) content.push({type:'localImage',path});
+        if (!content.some(part=>part.type==='localImage') && event.images?.length) content.push({type:'image'});
+        const item={type:'userMessage',id:'legacy:'+rows.length,content};
+        if (turnId) legacyTurns.add(turnId);
+        rows.push({id:turnId,startedAt:entry.timestamp,items:[item],legacy:true});
+      } else if (entry.type==='response_item' && event.type==='message' && event.role==='user' && turnId) {
+        const content=(event.content||[]).flatMap(part=>part?.type==='input_text'? [{type:'text',text:part.text}]
+          : part?.type==='input_image'? [{type:'image'}] : []);
+        const text=content.filter(part=>part.type==='text').map(part=>part.text).join('\n').trim();
+        if (/^(# AGENTS\.md instructions|Another language model started|<(environment_context|app-context|permissions|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|codex_internal_context|external_goal_objective|turn_aborted|subagent_notification)\b)/i.test(text)) continue;
+        rows.push({id:turnId,startedAt:entry.timestamp,items:[{type:'userMessage',id:'rollout:'+(event.id||rows.length),content}],fromResponse:true});
+      }
+    }
+    const items=remoteHistoryItems(chat,rows.filter(row=>
+      ((!row.legacy && !row.fromResponse) || !nativeTurns.has(row.id)) && (!row.fromResponse || !legacyTurns.has(row.id)))).slice(-120);
+    for (const item of items) {
+      if (/^(?:legacy|rollout):/.test(item.nativeMessageId)) item.nativeMessageId=null;
+      item.questionOnly=true;
+    }
+    return items;
+  }
   async function fetchRemoteRollout(client,chat,state,current) {
     if (state.readingRollout || Date.now() < state.nextRollout) return;
     state.readingRollout = true;
     state.nextRollout = Date.now() + 30000;
     try {
       if (!state.rolloutPath) {
-        const {thread} = await client.sendRequest('thread/read',{threadId:chat.threadId,includeTurns:false});
-        if (!current() || thread?.id !== chat.threadId) return;
-        state.model = typeof thread.model === 'string' ? thread.model : '';
-        const path = typeof thread.path === 'string' ? thread.path : '';
-        const parts = path.replaceAll('\\','/').split('/');
-        const basename = parts.pop();
-        if (!/^(?:\/|[a-z]:[\\/])/i.test(path) || parts.includes('..') || parts.includes('.')
-          || !parts.some(part=>part==='sessions'||part==='archived_sessions')
-          || !basename.startsWith('rollout-') || !basename.endsWith('-'+chat.threadId+'.jsonl')) {
-          state.nextRollout = Date.now()+120000;
+        const {thread}=await remoteRequest(client,'thread/read',{threadId:chat.threadId,includeTurns:false},12000);
+        if (!current()) return;
+        state.rolloutPath=remoteRolloutPath(thread,chat.threadId);
+        if (!state.rolloutPath) {
+          state.nextRollout=Date.now()+120000;
           return;
         }
-        state.rolloutPath = path;
+        state.model=typeof thread.model==='string'?thread.model:'';
       }
       const params = {path:state.rolloutPath};
-      const meta = await client.sendRequest('fs/getMetadata',params);
+      const meta = await remoteRequest(client,'fs/getMetadata',params);
       if (!current()) return;
-      if (meta?.isFile !== true || meta.isSymlink || !Number.isSafeInteger(meta.sizeBytes) || meta.sizeBytes <= 0 || meta.sizeBytes > REMOTE_ROLLOUT_LIMIT) {
+      if (meta?.isFile !== true || meta.isSymlink || !Number.isSafeInteger(meta.sizeBytes) || meta.sizeBytes <= 0) {
         state.nextRollout = Date.now()+120000;
         return;
       }
-      const revision = meta.modifiedAtMs+':'+meta.sizeBytes;
-      if (state.rolloutAck===revision || state.pendingRollout?.revision===revision) return;
-      const result = await client.sendRequest('fs/readFile',params);
-      if (!current() || typeof result?.dataBase64!=='string' || result.dataBase64.length>Math.ceil(REMOTE_ROLLOUT_LIMIT/3)*4) return;
-      state.pendingRollout = {key:chat.key,threadId:chat.threadId,revision,encoded:result.dataBase64};
+      const large=meta.sizeBytes>REMOTE_ROLLOUT_LIMIT;
+      state.rolloutSize=meta.sizeBytes;
+      const revision = (large?'filtered-history:':'')+meta.modifiedAtMs+':'+meta.sizeBytes;
+      const usageReady=state.rolloutAck===revision;
+      if (state.pendingRollout?.revision===revision || (usageReady && (!large || state.rolloutHistoryRevision===revision))) return;
+      const projected=large ? await readLargeRemoteRollout(client,state.rolloutPath) : null;
+      const encoded=large ? projected?.encoded : (await remoteRequest(client,'fs/readFile',params,15000))?.dataBase64;
+      if (!current()) return;
+      if (!encoded || encoded.length>Math.ceil(REMOTE_ROLLOUT_LIMIT/3)*4) {
+        state.nextRollout=Date.now()+120000;
+        return;
+      }
+      if (projected?.owner===chat.threadId && projected.history!==null) {
+        state.rolloutHistory=projected.history;
+        state.rolloutHistoryRevision=revision;
+        if (usageReady) {
+          updateRemoteMetrics(state,chat);
+          mountInputHistory();
+          renderThreadMetrics();
+        }
+      }
+      if (!usageReady) state.pendingRollout = {key:chat.key,threadId:chat.threadId,revision,encoded};
     } catch {
       state.rolloutPath = null;
       state.nextRollout = Date.now()+120000;
@@ -1066,7 +1217,11 @@
     state.pendingRollout = null;
     return pending || null;
   }
-  function updateRemoteMetrics(state) {
+  function updateRemoteMetrics(state,chat) {
+    if (state.metadataOnly!==false && typeof state.rolloutHistory==='string') {
+      state.items=remoteUserHistoryFromOutput(chat,state.rolloutHistory,state.turns.length?state.turns:null);
+      if (state.items.length) state.ready=true;
+    }
     state.metrics=remoteMetricsFromTurns(state.baseUsage,state.turns,state.items,state.rollout,state.model);
   }
   function refreshRemoteConversation() {
@@ -1076,7 +1231,7 @@
     const state = remoteConversation;
     const now = Date.now();
     if (now < state.nextPoll) return;
-    state.nextPoll = now + 1800;
+    state.nextPoll = now + 5000;
     const {client,usage} = readRemoteBindings(chat);
     const report = window.__diyRemoteRolloutStats;
     const newReport = report?.key === state.key && state.rolloutAck !== report.revision;
@@ -1088,8 +1243,8 @@
     if(usage && state.usageSignature!==usageSignature) {
       state.usageSignature=usageSignature;
       state.baseUsage=remoteUsageMetrics(usage);
-      updateRemoteMetrics(state);
-    } else if(newReport || !state.metrics) updateRemoteMetrics(state);
+      updateRemoteMetrics(state,chat);
+    } else if(newReport || !state.metrics) updateRemoteMetrics(state,chat);
     const current = () => !disposed && remoteConversation === state && activeRemoteChat()?.key === state.key;
     if(client && document.visibilityState==='visible') void fetchRemoteRollout(client,chat,state,current);
     if (!client || state.loading || now < state.nextHistory) {
@@ -1097,13 +1252,21 @@
       return;
     }
     state.loading = true;
-    void readRemoteTurns(client,chat.threadId,state.turns,current).then(turns=>{
+    function applyTurns(turns,metadataOnly) {
+      state.turns=turns;
+      state.metadataOnly=metadataOnly;
+      if (!metadataOnly) state.items=remoteHistoryItems(chat,turns);
+      updateRemoteMetrics(state,chat);
+      state.ready=true;
+      state.failed=false;
+      mountInputHistory();
+      renderThreadMetrics();
+    }
+    void readRemoteTurns(client,chat.threadId,state,current,turns=>{
+      if (current() && !state.items.length) applyTurns(turns,turns.length>0);
+    }).then(turns=>{
       if (!turns || !current()) return;
-      state.turns = turns;
-      state.items = remoteHistoryItems(chat,turns);
-      updateRemoteMetrics(state);
-      state.ready = true;
-      state.failed = false;
+      applyTurns(turns,turns.some(turn=>turn.itemsView==='notLoaded'));
       state.nextHistory = Date.now() + (turns.at(-1)?.status === 'inProgress' ? 6500 : 18000);
     },()=>{
       if (!current()) return;
@@ -1245,9 +1408,9 @@
       if (units.length !== 1) return null;
       return units[0].querySelector(bubbles) || units[0];
     }
-    function mountedById() {
-      if (!messageId) return null;
-      const key = CSS.escape(messageId);
+    function mountedById(id = messageId) {
+      if (!id) return null;
+      const key = CSS.escape(id);
       return mountedUnit('[data-history-message-id="'+key+'"], ['+unitKey+'="'+key+'"], ['+unitKey+'$=":'+key+'"]');
     }
     function mountedMatch(turnKey) {
@@ -1273,10 +1436,10 @@
     }
     const findButton = card.querySelector('[data-diy-history-find]');
     if (findButton) findButton.hidden = true;
-    const found = mountedById() || ((!turnId || !messageId) && mountedMatch());
+    const found = mountedById() || (turnId && mountedMatch(turnId)) || ((!turnId || !messageId) && mountedMatch());
     if (found) { highlight(found); return; }
 
-    const navigation = turnId && messageId && historySearchSource(transcript);
+    const navigation = turnId && historySearchSource(transcript);
     const terms = historySearchTerms(question);
     if (navigation && terms.length) {
       const {source,persisted} = navigation;
@@ -1289,15 +1452,19 @@
           if (!current() || signal.aborted) break;
           const parameters = {domain:source.domain, contextId:source.contextId, query};
           // The combined search can replace a history match with an in-memory match without a cursor.
+          function exactLocation(result) {
+            const locations = result?.matches?.map(match => match.location).filter(location =>
+              location?.contextId === source.contextId && location.domain === source.domain && location.turnKey === turnId
+              && location.unitId && (!messageId || location.unitId === messageId)) || [];
+            const units = new Set(locations.map(location => location.unitId));
+            return units.size === 1 ? locations.find(location => location.turnCursor != null) || locations[0] : null;
+          }
           const historical = persisted && await waitForHistoryNavigation(signal, () => persisted.search(parameters, {signal}));
-          const result = historical ?? await waitForHistoryNavigation(signal, () => source.search(parameters, {signal}));
+          const location = exactLocation(historical) || exactLocation(await waitForHistoryNavigation(signal, () => source.search(parameters, {signal})));
           if (!current() || signal.aborted) break;
-          const match = result?.matches?.find(({location}) => location?.contextId === source.contextId
-            && location.domain === source.domain && location.turnKey === turnId
-            && location.unitId === messageId && (!historical || location.turnCursor != null));
-          if (!match) continue;
-          await waitForHistoryNavigation(signal, () => source.ensureVisible(match.location, {signal}));
-          if (await highlightWhenMounted(mountedById, signal)) return;
+          if (!location) continue;
+          await waitForHistoryNavigation(signal, () => source.ensureVisible(location, {signal}));
+          if (await highlightWhenMounted(() => (messageId && mountedById(location.unitId)) || mountedMatch(turnId), signal)) return;
           break;
         }
       } catch { /* Older clients can still use the prompt rail. */ }
@@ -1342,12 +1509,13 @@
   function mountInputHistory(){
     if (historyJumpThread !== currentHistoryThreadId()) historyJumpRequest?.abort();
     if(!rightPanelEnabled||historyCollapsed)return;
-    const {key:current,ready,failed,items:history} = currentConversationData();
+    const {key:current,ready,failed,items:history,metadataOnly} = currentConversationData();
     const items = history.filter(item=>item?.id).reverse();
-    const signature = JSON.stringify([current,ready,failed,items.map(item=>[item.id,item.nativeMessageId,item.nativeTurnId,item.current,item.time,item.title,item.user.length,item.assistant?.length||0,item.user.slice(0,120),item.assistant?.slice(0,120)])]);
+    const signature = JSON.stringify([current,ready,failed,metadataOnly,items.map(item=>[item.id,item.nativeMessageId,item.nativeTurnId,item.current,item.time,item.title,item.user.length,item.assistant?.length||0,item.user.slice(0,120),item.assistant?.slice(0,120)])]);
     if(signature===historySignature)return;historySignature=signature;historyBody.replaceChildren();historyBody.scrollTop=0;
     if(!items.length){
-      const message = failed ? (uiLanguage==='en'?'Remote history is unavailable. Retrying…':'暂时无法读取远程历史，正在重试…')
+      const message = metadataOnly ? (uiLanguage==='en'?'Turn times loaded. Find past messages in the chat.':'已读取轮次耗时，历史正文可在对话中查找。')
+        : failed ? (uiLanguage==='en'?'Remote history is unavailable. Retrying…':'暂时无法读取远程历史，正在重试…')
         : L(current&&!ready?'正在读取当前会话历史…':'当前会话暂无历史提问');
       historyTitle.textContent=L('当前会话 · ')+message;
       const empty=document.createElement('div');empty.textContent=message;empty.style.cssText='padding:8px;opacity:.55;';historyBody.append(empty);return;
@@ -1387,6 +1555,10 @@
         card.style.flex = '0 0 auto';
         card.style.height = 'auto';
         card.append(meta, userExcerpt);
+      } else if (item.questionOnly && !item.assistant) {
+        card.style.flex='0 0 auto';
+        card.style.height='auto';
+        card.append(meta,userLabel,userExcerpt);
       } else {
         card.append(meta, userLabel, userExcerpt, assistantLabel, assistantExcerpt);
       }

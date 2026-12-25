@@ -9,9 +9,9 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyVersion("1.81.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.81.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.081")]
+[assembly: System.Reflection.AssemblyVersion("1.86.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.86.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.086")]
 
 class Launcher {
  sealed class PackageInfo {
@@ -100,7 +100,7 @@ class Launcher {
    var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((IPEndPoint)listener.LocalEndpoint).Port;listener.Stop();
    uint processId=StartPackaged(package.Aumid,"--remote-debugging-port="+port+" --remote-debugging-address=127.0.0.1");
    Process watcher = StartWatcher(node,root,port,opening.PipeName);
-    File.AppendAllText(Path.Combine(root,"launcher.log"),DateTime.Now.ToString("s")+" launcher 1.081 app="+app+" aumid="+package.Aumid+" pid="+processId+" port="+port+Environment.NewLine);
+   File.AppendAllText(Path.Combine(root,"launcher.log"),DateTime.Now.ToString("s")+" launcher 1.086 app="+app+" aumid="+package.Aumid+" pid="+processId+" port="+port+Environment.NewLine);
    MaximizeOnLaunch(processId);
    MonitorLifecycle(package,node,root,processId,watcher);
   }catch(Exception e){
@@ -134,11 +134,21 @@ class Launcher {
   try{if(watcher!=null)watcher.Dispose();}catch{}
  }
  static void MonitorLifecycle(PackageInfo package,string node,string root,uint processId,Process watcher){
+  uint lastReplacement=0;
+  var recoveryInterval=Stopwatch.StartNew();
   while(true){
    if(IsAlive(processId)){System.Threading.Thread.Sleep(1500);continue;}
    uint replacement=0;var wait=Stopwatch.StartNew();
    while(wait.ElapsedMilliseconds<5000&&replacement==0){replacement=FindReplacement(processId);if(replacement==0)System.Threading.Thread.Sleep(250);}
    if(replacement==0){StopWatcher(watcher);return;}
+   if(replacement==lastReplacement || (lastReplacement!=0 && recoveryInterval.ElapsedMilliseconds<30000)){
+    // Activating an existing single-instance app can return a short-lived PID.
+    // Watch the actual window instead of activating it again when that PID exits.
+    processId=replacement;
+    continue;
+   }
+   lastReplacement=replacement;
+   recoveryInterval.Restart();
    StopWatcher(watcher);
    try{
     int port=NextPort();
