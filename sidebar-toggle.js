@@ -979,6 +979,7 @@
   function remoteHistoryItems(chat, turns) {
     const items = [];
     const seenMessages = new Set();
+    const seenPromptKeys = new Map();
     for (const turn of turns) {
       for (const message of turn.items || []) {
         if (message?.type === 'userMessage' && message.id) {
@@ -993,8 +994,23 @@
           });
           const user = files.length ? '# Files mentioned by the user:\n\n' + files.map(name=>'## '+name).join('\n') + '\n\n## My request:\n'+text : text;
           if (!user) continue;
+          const sourcePriority = message.sourcePriority || (message.id.startsWith('legacy:') ? 2 : message.id.startsWith('rollout:') ? 1 : 3);
+          // Attachments are rendered separately from the question text. A
+          // legacy record may omit them while its native duplicate contains
+          // the same text, so the duplicate key intentionally uses text only.
+          const promptKey = String(turn.id || '') + '\0' + text;
+          const previous = seenPromptKeys.get(promptKey);
+          if (previous && previous.sourcePriority !== sourcePriority) {
+            if (sourcePriority > previous.sourcePriority) {
+              items[previous.index] = {id:chat.key+':'+message.id, nativeMessageId:message.id, nativeTurnId:turn.id, user, assistant:'',
+                title:items[previous.index].title, time:remoteTimestamp(turn.startedAt??turn.started_at??turn.startTime), sourcePriority};
+              seenPromptKeys.set(promptKey,{index:previous.index,sourcePriority});
+            }
+            continue;
+          }
           items.push({id:chat.key+':'+message.id, nativeMessageId:message.id, nativeTurnId:turn.id, user, assistant:'',
             title:'第 '+(items.length+1)+' 条提问', time:remoteTimestamp(turn.startedAt??turn.started_at??turn.startTime)});
+          seenPromptKeys.set(promptKey,{index:items.length-1,sourcePriority});
         } else if (message?.type === 'agentMessage' && typeof message.text === 'string' && items.length) {
           const item = items[items.length-1];
           item.assistant = [item.assistant,message.text].filter(Boolean).join('\n\n').slice(0,100000);
@@ -1074,20 +1090,23 @@
           (header ~ /"type"[[:space:]]*:[[:space:]]*"event_msg"/ &&
            body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"(task_started|task_complete|turn_aborted|token_count)"/)) print
       else if (header ~ /"type"[[:space:]]*:[[:space:]]*"compacted"/) print header "\"payload\":{}}"
-      else if (length($0)<=32768 && ((header ~ /"type"[[:space:]]*:[[:space:]]*"event_msg"/ &&
+      else if (length($0)<=1048576 && ((header ~ /"type"[[:space:]]*:[[:space:]]*"event_msg"/ &&
                (body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"user_message"/ ||
                 (body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"item_completed"/ &&
                  body ~ /"item"[[:space:]]*:[[:space:]]*[{][[:space:]]*"type"[[:space:]]*:[[:space:]]*"UserMessage"/))) ||
-               (turn && header ~ /"type"[[:space:]]*:[[:space:]]*"response_item"/ &&
+               (header ~ /"type"[[:space:]]*:[[:space:]]*"response_item"/ &&
                 body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"message"/ &&
                 body ~ /"role"[[:space:]]*:[[:space:]]*"user"/))) {
-        record=turn "\t" $0
+        record_turn=turn
+        if (match(body,/"turn_id"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+          record_turn=substr(body,RSTART,RLENGTH)
+          sub(/^[^:]+:[[:space:]]*"/,"",record_turn)
+          sub(/"$/,"",record_turn)
+        }
+        if (record_turn=="") record_turn="response:" count
+        record=record_turn "\t" $0
         questions[count++]=record
         bytes+=length(record)+1
-        while (count-first>240 || bytes>4194304) {
-          bytes-=length(questions[first])+1
-          delete questions[first++]
-        }
       }
       if (header ~ /"type"[[:space:]]*:[[:space:]]*"event_msg"/ &&
           body ~ /^[[:space:]]*"type"[[:space:]]*:[[:space:]]*"(task_complete|turn_aborted)"/) turn=""
@@ -1105,7 +1124,7 @@
       env:{LC_ALL:'C'},
       sandboxPolicy:{type:'readOnly'},
       timeoutMs:12000,
-      outputBytesCap:12*1024*1024
+      outputBytesCap:48*1024*1024
     },15000);
     const separator='\nCODEX_USAGE_COMPLETE\n', complete='CODEX_HISTORY_COMPLETE\n';
     const end=result?.stdout?.indexOf?.(separator)??-1;
@@ -1124,23 +1143,21 @@
     return {encoded:btoa(binary),history,owner:owner?.type==='session_meta'?owner.payload?.id:null};
   }
   function remoteUserHistoryFromOutput(chat,history,turns) {
-    const visibleTurns=turns && new Set(turns.map(turn=>turn.id));
     const nativeTurns=new Set(), legacyTurns=new Set(), rows=[];
     for (const line of history.split('\n')) {
       const separator=line.indexOf('\t');
       let entry;
       try { entry=JSON.parse(line.slice(separator+1)); } catch { continue; }
       const event=entry?.payload, turnId=event?.turn_id||line.slice(0,Math.max(0,separator));
-      if (!event || (event.thread_id && event.thread_id!==chat.threadId)
-          || (turnId && visibleTurns && !visibleTurns.has(turnId))) continue;
+      if (!event || (event.thread_id && event.thread_id!==chat.threadId)) continue;
       if (entry.type==='event_msg' && event.type==='item_completed' && event.item?.type==='UserMessage' && event.item.id && turnId) {
         nativeTurns.add(turnId);
-        rows.push({id:turnId,startedAt:entry.timestamp,items:[{...event.item,type:'userMessage'}]});
+        rows.push({id:turnId,startedAt:entry.timestamp,items:[{...event.item,type:'userMessage',sourcePriority:3}]});
       } else if (entry.type==='event_msg' && event.type==='user_message' && typeof event.message==='string') {
         const content=[{type:'text',text:event.message}];
         if (Array.isArray(event.local_images)) for (const path of event.local_images) content.push({type:'localImage',path});
         if (!content.some(part=>part.type==='localImage') && event.images?.length) content.push({type:'image'});
-        const item={type:'userMessage',id:'legacy:'+rows.length,content};
+        const item={type:'userMessage',id:'legacy:'+rows.length,content,sourcePriority:2};
         if (turnId) legacyTurns.add(turnId);
         rows.push({id:turnId,startedAt:entry.timestamp,items:[item],legacy:true});
       } else if (entry.type==='response_item' && event.type==='message' && event.role==='user' && turnId) {
@@ -1148,11 +1165,13 @@
           : part?.type==='input_image'? [{type:'image'}] : []);
         const text=content.filter(part=>part.type==='text').map(part=>part.text).join('\n').trim();
         if (/^(# AGENTS\.md instructions|Another language model started|<(environment_context|app-context|permissions|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|codex_internal_context|external_goal_objective|turn_aborted|subagent_notification)\b)/i.test(text)) continue;
-        rows.push({id:turnId,startedAt:entry.timestamp,items:[{type:'userMessage',id:'rollout:'+(event.id||rows.length),content}],fromResponse:true});
+        rows.push({id:turnId || 'response:'+event.id,startedAt:entry.timestamp,items:[{type:'userMessage',id:'rollout:'+(event.id||rows.length),content,sourcePriority:1}],fromResponse:true});
       }
     }
-    const items=remoteHistoryItems(chat,rows.filter(row=>
-      ((!row.legacy && !row.fromResponse) || !nativeTurns.has(row.id)) && (!row.fromResponse || !legacyTurns.has(row.id)))).slice(-120);
+    // The rollout can contain parent-branch turns that are absent from the
+    // current thread/turns listing. Keep them here. Native events win over
+    // legacy and response-only duplicates inside remoteHistoryItems.
+    const items=remoteHistoryItems(chat,rows);
     for (const item of items) {
       if (/^(?:legacy|rollout):/.test(item.nativeMessageId)) item.nativeMessageId=null;
       item.questionOnly=true;

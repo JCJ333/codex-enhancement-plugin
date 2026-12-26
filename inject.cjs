@@ -91,7 +91,6 @@ const remoteUsageByTarget=new Map();
 const conversationHistoryCache=new Map();
 const conversationAncestorPathCache=new Map();
 const snapshotCacheByThread=new Map();
-const HISTORY_PANEL_LIMIT=120;
 const SNAPSHOT_CACHE_MS=3500;
 const USER_THREAD_FILTER="agent_role IS NULL AND (thread_source = 'user' OR (thread_source IS NULL AND COALESCE(source,'') NOT LIKE '%\"subagent\"%'))";
 const HISTORY_CHECKPOINT_BYTES=4096;
@@ -172,13 +171,13 @@ function findAncestorRollout(db,threadId,hintFile) {
     const sessionsRoot=path.resolve(hintDirectory,'..','..','..');
     const pending=[[sessionsRoot,0]];
     let visited=0;
-    while(pending.length && visited<4000 && !found) {
+    while(pending.length && visited<10000 && !found) {
       const [directory,depth]=pending.shift();
       let entries=[];try{entries=fs.readdirSync(directory,{withFileTypes:true});}catch{continue;}
       visited+=entries.length;
       for(const entry of entries) {
         if(entry.isFile() && (entry.name.endsWith('_'+threadId+'.jsonl') || entry.name.endsWith('-'+threadId+'.jsonl'))){found=path.join(directory,entry.name);break;}
-        if(entry.isDirectory() && depth<3)pending.push([path.join(directory,entry.name),depth+1]);
+        if(entry.isDirectory() && depth<8)pending.push([path.join(directory,entry.name),depth+1]);
       }
     }
   }
@@ -189,7 +188,10 @@ function findAncestorRollout(db,threadId,hintFile) {
 // each parent once, before processing this file's first session_meta.
 function* inheritedHistory(db, base, seen, end = Infinity, hintFile = null) {
   if (!base?.thread_id || seen.has(base.thread_id)) return;
-  const limit = Math.min(end, base.end_ordinal_exclusive);
+  // Ordinals are local to each physical rollout file. A child branch's
+  // cutoff must not truncate the parent file at the same numeric ordinal.
+  const limit = Number.isSafeInteger(base.end_ordinal_exclusive)
+    ? base.end_ordinal_exclusive : end;
   if (!Number.isSafeInteger(limit) || limit <= 0) return;
   seen.add(base.thread_id);
   let fd;
@@ -323,7 +325,9 @@ function inputHistorySnapshot(db,threadId,resolveProject,projectless){
   const revision=cached?.revision||String(turns.length);
   let items=cached?.snapshotItems;
   if(cached?.snapshotRevision!==revision||!items){
-    const start=Math.max(0,turns.length-HISTORY_PANEL_LIMIT);
+    // Keep the complete reconstructed lineage. The rollout reader already
+    // excludes internal prompts and preserves branch/edit prefixes.
+    const start=0;
     items=turns.slice(start).map((turn,index)=>({id:threadId+':turn:'+ (start+index),title:'第 '+(start+index+1)+' 条提问',project:activeProject?.name||'未分类',
       nativeMessageId:turn.nativeMessageId,nativeTurnId:turn.nativeTurnId,
       current:false,time:turn.time,user:turn.user||'',assistant:turn.assistant||'',text:'你：\n'+(turn.user||'')+(turn.assistant?'\n\nCodex：\n'+turn.assistant:'')}));
